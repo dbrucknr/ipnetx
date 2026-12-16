@@ -1076,30 +1076,45 @@ mod tests {
     #[test]
     fn test_v4_parse_missing_separator() {
         // Common mistake: using '-' instead of '..'
-        let err = "10.0.0.1-10.0.0.255".parse::<IpRange<Ipv4Addr>>().unwrap_err();
+        let err = "10.0.0.1-10.0.0.255"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
         assert_eq!(err, ParseRangeError::MissingSeparator);
     }
 
     // cargo test range::tests::test_v4_parse_invalid_start
     #[test]
     fn test_v4_parse_invalid_start() {
-        let err = "999.0.0.1..10.0.0.255".parse::<IpRange<Ipv4Addr>>().unwrap_err();
+        let err = "999.0.0.1..10.0.0.255"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
         assert_eq!(err, ParseRangeError::InvalidStart);
     }
 
     // cargo test range::tests::test_v4_parse_invalid_end
     #[test]
     fn test_v4_parse_invalid_end() {
-        let err = "10.0.0.1..999.0.0.255".parse::<IpRange<Ipv4Addr>>().unwrap_err();
+        let err = "10.0.0.1..999.0.0.255"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
         assert_eq!(err, ParseRangeError::InvalidEnd);
     }
 
     // cargo test range::tests::test_v4_parse_error_display
     #[test]
     fn test_v4_parse_error_display() {
-        assert_eq!(ParseRangeError::MissingSeparator.to_string(), "missing '..' separator");
-        assert_eq!(ParseRangeError::InvalidStart.to_string(), "invalid start address");
-        assert_eq!(ParseRangeError::InvalidEnd.to_string(), "invalid end address");
+        assert_eq!(
+            ParseRangeError::MissingSeparator.to_string(),
+            "missing '..' separator"
+        );
+        assert_eq!(
+            ParseRangeError::InvalidStart.to_string(),
+            "invalid start address"
+        );
+        assert_eq!(
+            ParseRangeError::InvalidEnd.to_string(),
+            "invalid end address"
+        );
     }
 
     // cargo test range::tests::test_v6_parse_valid
@@ -1168,7 +1183,9 @@ mod tests {
     // cargo test range::tests::test_v6_parse_rejects_v4_address
     #[test]
     fn test_v6_parse_rejects_v4_address() {
-        let err = "10.0.0.1..10.0.0.255".parse::<IpRange<Ipv6Addr>>().unwrap_err();
+        let err = "10.0.0.1..10.0.0.255"
+            .parse::<IpRange<Ipv6Addr>>()
+            .unwrap_err();
         assert_eq!(err, ParseRangeError::InvalidStart);
     }
 }

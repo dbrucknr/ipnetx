@@ -10,11 +10,11 @@
 //!   cargo bench --bench ipset
 //! (output lands in target/criterion/report/index.html)
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use std::hint::black_box;
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use ipnetx::ipset::{IpSet, IpSetBuilder};
 use ipnetx::prefix::IpPrefix;
 use ipnetx::range::IpRange;
+use std::hint::black_box;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 // ---------------------------------------------------------------------------
@@ -71,7 +71,11 @@ fn make_set_v6(count: u32) -> IpSet<Ipv6Addr> {
         builder.add_prefix(v6_block(i));
     }
     let set = builder.build();
-    assert_eq!(set.len(), count as usize, "make_set_v6 must not merge ranges");
+    assert_eq!(
+        set.len(),
+        count as usize,
+        "make_set_v6 must not merge ranges"
+    );
     set
 }
 
@@ -91,7 +95,11 @@ fn make_unaligned_set(count: u32) -> IpSet<Ipv4Addr> {
         ));
     }
     let set = builder.build();
-    assert_eq!(set.len(), count as usize, "make_unaligned_set must not merge ranges");
+    assert_eq!(
+        set.len(),
+        count as usize,
+        "make_unaligned_set must not merge ranges"
+    );
     set
 }
 
@@ -113,7 +121,11 @@ fn make_sparse_set(start_offset: u32, count: u32) -> IpSet<Ipv4Addr> {
         ));
     }
     let set = builder.build();
-    assert_eq!(set.len(), count as usize, "make_sparse_set must not merge ranges");
+    assert_eq!(
+        set.len(),
+        count as usize,
+        "make_sparse_set must not merge ranges"
+    );
     set
 }
 
@@ -159,7 +171,9 @@ fn bench_contains_prefix(c: &mut Criterion) {
         let hit = IpPrefix::new(Ipv4Addr::from_bits(mid + 64 + 5), 26).unwrap();
         let gap = IpPrefix::new(Ipv4Addr::from_bits(mid + 256), 24).unwrap();
         let span = IpPrefix::new(Ipv4Addr::from_bits(mid), 23).unwrap();
-        assert!(set.contains_prefix(hit) && !set.contains_prefix(gap) && !set.contains_prefix(span));
+        assert!(
+            set.contains_prefix(hit) && !set.contains_prefix(gap) && !set.contains_prefix(span)
+        );
 
         group.bench_with_input(BenchmarkId::new("v4_hit", size), &size, |b, _| {
             b.iter(|| set.contains_prefix(black_box(hit)));
@@ -171,9 +185,13 @@ fn bench_contains_prefix(c: &mut Criterion) {
             b.iter(|| set.contains_prefix(black_box(span)));
         });
         // The equivalent range-form spelling, kept as a baseline.
-        group.bench_with_input(BenchmarkId::new("v4_hit_range_form", size), &size, |b, _| {
-            b.iter(|| set.contains_range(black_box(hit).masked().to_range()));
-        });
+        group.bench_with_input(
+            BenchmarkId::new("v4_hit_range_form", size),
+            &size,
+            |b, _| {
+                b.iter(|| set.contains_range(black_box(hit).masked().to_range()));
+            },
+        );
 
         let set6 = make_set_v6(size);
         let base = v6_block(size / 2);
@@ -183,7 +201,8 @@ fn bench_contains_prefix(c: &mut Criterion) {
         )
         .unwrap();
         // /48 immediately after the middle block: the stride leaves it unstored.
-        let gap6 = IpPrefix::new(Ipv6Addr::from_bits(base.ip().to_bits() + (1u128 << 80)), 48).unwrap();
+        let gap6 =
+            IpPrefix::new(Ipv6Addr::from_bits(base.ip().to_bits() + (1u128 << 80)), 48).unwrap();
         assert!(set6.contains_prefix(hit6) && !set6.contains_prefix(gap6));
         group.bench_with_input(BenchmarkId::new("v6_hit", size), &size, |b, _| {
             b.iter(|| set6.contains_prefix(black_box(hit6)));
@@ -361,14 +380,21 @@ fn bench_is_subset_of(c: &mut Criterion) {
 ///   unaligned — `10.0.0.1..10.0.0.254`; produces 14 prefixes (staircase).
 fn bench_iprange_prefixes(c: &mut Criterion) {
     let mut group = c.benchmark_group("iprange_prefixes");
-    let aligned = IpRange::new(Ipv4Addr::new(192, 168, 1, 0), Ipv4Addr::new(192, 168, 1, 255));
+    let aligned = IpRange::new(
+        Ipv4Addr::new(192, 168, 1, 0),
+        Ipv4Addr::new(192, 168, 1, 255),
+    );
     group.bench_with_input(BenchmarkId::from_parameter("aligned"), &aligned, |b, r| {
         b.iter(|| black_box(r.prefixes()));
     });
     let unaligned = IpRange::new(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 254));
-    group.bench_with_input(BenchmarkId::from_parameter("unaligned"), &unaligned, |b, r| {
-        b.iter(|| black_box(r.prefixes()));
-    });
+    group.bench_with_input(
+        BenchmarkId::from_parameter("unaligned"),
+        &unaligned,
+        |b, r| {
+            b.iter(|| black_box(r.prefixes()));
+        },
+    );
     group.finish();
 }
 

@@ -220,8 +220,6 @@ impl<A: IpAddress> IpPrefix<A> {
         let shifted = u128::MAX.checked_shl(shift as u32).unwrap_or(0);
         addr_max & shifted
     }
-
-
 }
 
 impl<A: IpAddress> std::fmt::Display for IpPrefix<A> {
@@ -421,7 +419,9 @@ mod tests {
         assert_eq!(range.start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
         assert_eq!(
             range.end(),
-            Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff)
+            Ipv6Addr::new(
+                0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
+            )
         );
     }
 
@@ -516,8 +516,7 @@ mod tests {
     #[test]
     fn test_v6_masked_slash128() {
         // /128 has no host bits — masked() is always a no-op
-        let prefix =
-            IpPrefix::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 128).unwrap();
+        let prefix = IpPrefix::new(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 128).unwrap();
         let masked = prefix.masked();
         assert_eq!(masked.ip(), Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1));
         assert_eq!(masked.mask(), 128);
@@ -722,9 +721,18 @@ mod tests {
     // cargo test prefix::tests::test_v4_parse_error_display
     #[test]
     fn test_v4_parse_error_display() {
-        assert_eq!(ParsePrefixError::MissingSeparator.to_string(), "missing '/' separator");
-        assert_eq!(ParsePrefixError::InvalidAddress.to_string(), "invalid IP address");
-        assert_eq!(ParsePrefixError::InvalidMask.to_string(), "invalid prefix length");
+        assert_eq!(
+            ParsePrefixError::MissingSeparator.to_string(),
+            "missing '/' separator"
+        );
+        assert_eq!(
+            ParsePrefixError::InvalidAddress.to_string(),
+            "invalid IP address"
+        );
+        assert_eq!(
+            ParsePrefixError::InvalidMask.to_string(),
+            "invalid prefix length"
+        );
     }
 
     // cargo test prefix::tests::test_v6_parse_valid

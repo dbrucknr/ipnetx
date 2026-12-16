@@ -15,6 +15,17 @@ use crate::{
 /// [`build`](IpSetBuilder::build) is called the builder normalizes both sides
 /// and computes the difference in a single O((n + k) log(n + k)) pass.
 ///
+/// # Memory
+///
+/// Memory follows the distinct ranges, not the number of calls. Each side
+/// (additions and removals) is merged in place whenever it grows to twice
+/// what its last merge left, and to at least a few thousand ranges, so a
+/// million additions of one prefix hold a few thousand ranges at most, not
+/// a million, and a side that collapses on merging gives back the memory
+/// it no longer needs. Merging keeps the cost of each call O(log n),
+/// amortized, and never changes the set that
+/// [`build`](IpSetBuilder::build) returns.
+///
 /// # Examples
 ///
 /// ```
@@ -31,8 +42,44 @@ use crate::{
 /// assert!(set.contains_ip(Ipv4Addr::new(10, 0, 0, 2)));
 /// ```
 pub struct IpSetBuilder<A: IpAddress> {
-    adds: Vec<IpRange<A>>,
-    removes: Vec<IpRange<A>>,
+    adds: Pending<A>,
+    removes: Pending<A>,
+}
+
+/// The fewest ranges a side of the builder holds before it is merged.
+const MERGE_FLOOR: usize = 4096;
+
+/// One side of a builder: ranges added (or removed) and not yet built,
+/// merged in place as they grow so that memory stays bounded.
+struct Pending<A: IpAddress> {
+    ranges: Vec<IpRange<A>>,
+    /// The length at which `ranges` is merged next.
+    merge_at: usize,
+    /// The smallest `merge_at` may be.
+    floor: usize,
+}
+
+impl<A: IpAddress> Pending<A> {
+    fn new(floor: usize) -> Self {
+        Self {
+            ranges: Vec::new(),
+            merge_at: floor,
+            floor,
+        }
+    }
+
+    /// Records `range`, then merges if the side has doubled since its last
+    /// merge. The union of the ranges is unchanged by merging.
+    fn push(&mut self, range: IpRange<A>) {
+        self.ranges.push(range);
+        if self.ranges.len() >= self.merge_at {
+            self.ranges = normalize(std::mem::take(&mut self.ranges));
+            self.merge_at = self.ranges.len().saturating_mul(2).max(self.floor);
+            // Normalizing keeps the input's allocation, so a buffer that
+            // collapsed would hold its old size until the next merge.
+            self.ranges.shrink_to(self.merge_at);
+        }
+    }
 }
 
 impl<A: IpAddress> Default for IpSetBuilder<A> {
@@ -46,14 +93,27 @@ impl<A: IpAddress> IpSetBuilder<A> {
     ///
     /// Equivalent to [`IpSetBuilder::default`].
     pub fn new() -> Self {
-        Self { adds: Vec::new(), removes: Vec::new() }
+        Self {
+            adds: Pending::new(MERGE_FLOOR),
+            removes: Pending::new(MERGE_FLOOR),
+        }
+    }
+
+    /// A builder that merges each side once it holds `floor` ranges, or
+    /// twice what its last merge left. Only tests choose a floor.
+    #[cfg(test)]
+    pub(crate) fn with_merge_floor(floor: usize) -> Self {
+        Self {
+            adds: Pending::new(floor),
+            removes: Pending::new(floor),
+        }
     }
 
     /// Adds a single IP address to the set.
     ///
     /// Equivalent to adding a host prefix (`/32` for IPv4, `/128` for IPv6).
-    /// Adjacent or overlapping entries are merged when [`build`](IpSetBuilder::build)
-    /// is called.
+    /// Adjacent or overlapping entries are merged as the builder grows, and
+    /// when [`build`](IpSetBuilder::build) is called.
     pub fn add_ip(&mut self, ip: A) {
         // A single IP is nothing more than a range where start == end — a range of size 1
         let range = IpRange::new(ip, ip);
@@ -72,7 +132,8 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// Adds an address range to the set.
     ///
     /// Invalid ranges (`start > end`) are silently ignored. Adjacent or
-    /// overlapping ranges are merged when [`build`](IpSetBuilder::build) is called.
+    /// overlapping ranges are merged as the builder grows, and when
+    /// [`build`](IpSetBuilder::build) is called.
     pub fn add_range(&mut self, range: IpRange<A>) {
         if range.is_valid() {
             self.adds.push(range);
@@ -82,8 +143,9 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// Queues an address range for removal.
     ///
     /// The removal is applied at [`build`](IpSetBuilder::build) time against the
-    /// fully merged add-set. This is O(1) — removals are accumulated and
-    /// processed in a single pass during `build()`.
+    /// fully merged add-set. This is O(1) amortized: removals are
+    /// accumulated, merged among themselves as they grow, and applied in a
+    /// single pass during `build()`.
     ///
     /// Invalid ranges (`start > end`) are silently ignored.
     pub fn remove_range(&mut self, range: IpRange<A>) {
@@ -176,11 +238,11 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// The resulting [`IpSet`] contains non-overlapping ranges in ascending order.
     #[must_use]
     pub fn build(self) -> IpSet<A> {
-        let adds = IpSet::new(normalize(self.adds));
-        if self.removes.is_empty() {
+        let adds = IpSet::new(normalize(self.adds.ranges));
+        if self.removes.ranges.is_empty() {
             return adds;
         }
-        let removes = IpSet::new(normalize(self.removes));
+        let removes = IpSet::new(normalize(self.removes.ranges));
         adds.difference(&removes)
     }
 }
@@ -438,9 +500,7 @@ impl<A: IpAddress> IpSet<A> {
     #[must_use]
     pub fn count(&self) -> u128 {
         self.ranges.iter().fold(0u128, |acc, r| {
-            acc.saturating_add(
-                (r.end().to_u128() - r.start().to_u128()).saturating_add(1),
-            )
+            acc.saturating_add((r.end().to_u128() - r.start().to_u128()).saturating_add(1))
         })
     }
 
@@ -468,8 +528,7 @@ impl<A: IpAddress> IpSet<A> {
     #[must_use]
     pub fn count_checked(&self) -> Option<u128> {
         self.ranges.iter().try_fold(0u128, |acc, r| {
-            let range_count =
-                (r.end().to_u128() - r.start().to_u128()).checked_add(1)?;
+            let range_count = (r.end().to_u128() - r.start().to_u128()).checked_add(1)?;
             acc.checked_add(range_count)
         })
     }
@@ -857,6 +916,98 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    // --- Memory ---
+
+    // cargo test ipset::tests::test_duplicate_adds_stay_bounded
+    #[test]
+    fn test_duplicate_adds_stay_bounded() {
+        let prefix = IpPrefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap();
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        for _ in 0..100_000 {
+            builder.add_prefix(prefix);
+            assert!(builder.adds.ranges.len() <= MERGE_FLOOR);
+        }
+        let set = builder.build();
+        assert_eq!(set.ranges(), &[prefix.to_range()]);
+    }
+
+    // cargo test ipset::tests::test_duplicate_removes_stay_bounded
+    #[test]
+    fn test_duplicate_removes_stay_bounded() {
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.add_prefix(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap());
+        for _ in 0..100_000 {
+            builder.remove_ip(Ipv4Addr::new(10, 0, 0, 1));
+            assert!(builder.removes.ranges.len() <= MERGE_FLOOR);
+        }
+        let set = builder.build();
+        assert!(!set.contains_ip(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(set.contains_ip(Ipv4Addr::new(10, 0, 0, 2)));
+    }
+
+    // cargo test ipset::tests::test_collapsed_buffer_releases_its_memory
+    #[test]
+    fn test_collapsed_buffer_releases_its_memory() {
+        // 65 535 hosts two apart grow the buffer well past the floor; one
+        // covering /0 then collapses it to a single range, and the spare
+        // allocation must go with it.
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        for index in 0..65_535_u32 {
+            builder.add_ip(Ipv4Addr::from(index * 2));
+        }
+        builder.add_prefix(IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap());
+        assert_eq!(builder.adds.ranges.len(), 1);
+        assert!(builder.adds.ranges.capacity() <= MERGE_FLOOR);
+        assert_eq!(builder.adds.merge_at, MERGE_FLOOR);
+    }
+
+    // cargo test ipset::tests::test_distinct_ranges_are_all_kept
+    #[test]
+    fn test_distinct_ranges_are_all_kept() {
+        // Hosts two apart never merge, so all are kept, and the builder
+        // holds at most twice them between merges.
+        let hosts: Vec<Ipv4Addr> = (0..20_000_u32)
+            .map(|index| Ipv4Addr::from(0x0A00_0000 + index * 2))
+            .collect();
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        for host in &hosts {
+            builder.add_ip(*host);
+            let bound = (hosts.len() * 2).max(MERGE_FLOOR);
+            assert!(builder.adds.ranges.len() <= bound);
+            assert!(builder.adds.ranges.capacity() <= bound * 2);
+        }
+        let set = builder.build();
+        assert_eq!(set.len(), hosts.len());
+        assert!(hosts.iter().all(|host| set.contains_ip(*host)));
+    }
+
+    // cargo test ipset::tests::test_merging_never_changes_the_set
+    #[test]
+    fn test_merging_never_changes_the_set() {
+        // A floor of 2 merges after nearly every call; usize::MAX never
+        // merges until build. Removes still win, whatever the order.
+        let ops = [
+            (true, (10, 0, 0, 0), (10, 0, 0, 255)),
+            (false, (10, 0, 0, 16), (10, 0, 0, 31)),
+            (true, (10, 0, 0, 20), (10, 0, 1, 10)),
+            (false, (10, 0, 0, 250), (10, 0, 1, 2)),
+            (true, (10, 0, 0, 0), (10, 0, 0, 0)),
+        ];
+        let build = |floor| {
+            let mut builder = IpSetBuilder::<Ipv4Addr>::with_merge_floor(floor);
+            for (add, (a, b, c, d), (e, f, g, h)) in ops {
+                let range = IpRange::new(Ipv4Addr::new(a, b, c, d), Ipv4Addr::new(e, f, g, h));
+                if add {
+                    builder.add_range(range)
+                } else {
+                    builder.remove_range(range)
+                }
+            }
+            builder.build()
+        };
+        assert_eq!(build(2), build(usize::MAX));
+    }
+
     // --- Construction ---
 
     // cargo test ipset::tests::test_v4_ipset_default_construction
@@ -1090,10 +1241,22 @@ mod tests {
         builder.remove_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 5));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 2);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 4));
-        assert_eq!(ipset.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 6));
-        assert_eq!(ipset.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 4)
+        );
+        assert_eq!(
+            ipset.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 6)
+        );
+        assert_eq!(
+            ipset.ranges()[1].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
     }
 
     // cargo test ipset::tests::test_remove_ip_not_in_set
@@ -1152,8 +1315,14 @@ mod tests {
         builder.add_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11)
+        );
     }
 
     // Note on remove operations: removing from the middle of a stored range requires splitting it into up to two pieces.
@@ -1193,8 +1362,14 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
     }
 
     // --- Remove Range ---
@@ -1323,8 +1498,14 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
     }
 
     // cargo test ipset::tests::test_v6_remove_range_clips_left_of_stored
@@ -1342,8 +1523,14 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 6));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 6)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
     }
 
     // cargo test ipset::tests::test_v6_remove_range_clips_right_of_stored
@@ -1361,8 +1548,14 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 5));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 5)
+        );
     }
 
     // cargo test ipset::tests::test_v6_remove_range_middle_split
@@ -1380,10 +1573,22 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 2);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 3));
-        assert_eq!(ipset.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 8));
-        assert_eq!(ipset.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 3)
+        );
+        assert_eq!(
+            ipset.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 8)
+        );
+        assert_eq!(
+            ipset.ranges()[1].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
     }
 
     // --- Remove Prefix
@@ -1403,8 +1608,11 @@ mod tests {
     #[test]
     fn test_v6_remove_prefix() {
         let mut builder = IpSetBuilder::<Ipv6Addr>::new();
-        builder.add_prefix(IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32).unwrap());
-        builder.remove_prefix(IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32).unwrap());
+        builder
+            .add_prefix(IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32).unwrap());
+        builder.remove_prefix(
+            IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32).unwrap(),
+        );
         assert!(builder.build().is_empty());
     }
 
@@ -1495,8 +1703,14 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 30));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 30)
+        );
     }
 
     // cargo test ipset::tests::test_v4_builder_overlapping_ranges_merged
@@ -1533,10 +1747,22 @@ mod tests {
         ));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 2);
-        assert_eq!(ipset.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(ipset.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
-        assert_eq!(ipset.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 50));
-        assert_eq!(ipset.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 60));
+        assert_eq!(
+            ipset.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            ipset.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20)
+        );
+        assert_eq!(
+            ipset.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 50)
+        );
+        assert_eq!(
+            ipset.ranges()[1].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 60)
+        );
     }
 
     // cargo test ipset::tests::test_v4_builder_three_ranges_partial_merge
@@ -2559,7 +2785,10 @@ mod tests {
         );
         let d = a.difference(&b);
         assert_eq!(d.len(), 1);
-        assert_eq!(d.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11));
+        assert_eq!(
+            d.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11)
+        );
         assert_eq!(d.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
     }
 
@@ -2656,9 +2885,15 @@ mod tests {
         assert_eq!(d.len(), 3);
         assert_eq!(d.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
         assert_eq!(d.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 9));
-        assert_eq!(d.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21));
+        assert_eq!(
+            d.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21)
+        );
         assert_eq!(d.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 49));
-        assert_eq!(d.ranges()[2].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61));
+        assert_eq!(
+            d.ranges()[2].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61)
+        );
         assert_eq!(d.ranges()[2].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 100));
     }
 
@@ -2846,7 +3081,10 @@ mod tests {
         );
         let i = a.intersection(&b);
         assert_eq!(i.len(), 1);
-        assert_eq!(i.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            i.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
         assert_eq!(i.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 15));
     }
 
@@ -2907,9 +3145,15 @@ mod tests {
 
         let i = a.intersection(&b);
         assert_eq!(i.len(), 2);
-        assert_eq!(i.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            i.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
         assert_eq!(i.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
-        assert_eq!(i.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 50));
+        assert_eq!(
+            i.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 50)
+        );
         assert_eq!(i.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 60));
     }
 
@@ -2927,7 +3171,10 @@ mod tests {
         );
         let i = a.intersection(&b);
         assert_eq!(i.len(), 1);
-        assert_eq!(i.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
+        assert_eq!(
+            i.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10)
+        );
         assert_eq!(i.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10));
     }
 
@@ -3094,11 +3341,17 @@ mod tests {
     #[test]
     fn test_v6_complement_starts_at_zero() {
         // Set starting at :: — no head gap in complement
-        let a = make_v6_set(Ipv6Addr::from(0u128), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xff));
+        let a = make_v6_set(
+            Ipv6Addr::from(0u128),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xff),
+        );
         let c = a.complement();
         assert_eq!(c.len(), 1);
         // ::ff is 0xff; next address is 0x100 = ::100
-        assert_eq!(c.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0x100));
+        assert_eq!(
+            c.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0x100)
+        );
         assert_eq!(c.ranges()[0].end(), Ipv6Addr::from(u128::MAX));
     }
 
@@ -3115,9 +3368,7 @@ mod tests {
         assert_eq!(c.ranges()[0].start(), Ipv6Addr::from(0u128));
         assert_eq!(
             c.ranges()[0].end(),
-            Ipv6Addr::from(
-                Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0).to_bits() - 1
-            )
+            Ipv6Addr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0).to_bits() - 1)
         );
     }
 
@@ -3139,9 +3390,15 @@ mod tests {
         assert_eq!(c.len(), 3);
         assert_eq!(c.ranges()[0].start(), Ipv6Addr::from(0u128));
         assert_eq!(c.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 9));
-        assert_eq!(c.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21));
+        assert_eq!(
+            c.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21)
+        );
         assert_eq!(c.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 49));
-        assert_eq!(c.ranges()[2].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61));
+        assert_eq!(
+            c.ranges()[2].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61)
+        );
         assert_eq!(c.ranges()[2].end(), Ipv6Addr::from(u128::MAX));
     }
 
@@ -3532,8 +3789,14 @@ mod tests {
         let set: IpSetBuilder<Ipv6Addr> = ranges.into_iter().collect();
         let set = set.build();
         assert_eq!(set.len(), 1);
-        assert_eq!(set.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(set.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xff));
+        assert_eq!(
+            set.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            set.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0xff)
+        );
     }
 
     // cargo test ipset::tests::test_v6_from_iter_ranges
@@ -3557,7 +3820,10 @@ mod tests {
         let set = make_v4_set(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255));
         let collected: Vec<_> = (&set).into_iter().collect();
         assert_eq!(collected.len(), 1);
-        assert_eq!(*collected[0], IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255)));
+        assert_eq!(
+            *collected[0],
+            IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255))
+        );
     }
 
     // cargo test ipset::tests::test_v4_for_loop_ref
@@ -3577,7 +3843,10 @@ mod tests {
         let set = make_v4_set(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255));
         let collected: Vec<IpRange<Ipv4Addr>> = set.into_iter().collect();
         assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0], IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255)));
+        assert_eq!(
+            collected[0],
+            IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255))
+        );
     }
 
     // cargo test ipset::tests::test_v4_into_iter_empty
@@ -3592,11 +3861,20 @@ mod tests {
     #[test]
     fn test_v4_into_iter_multi_range() {
         let mut builder = IpSetBuilder::<Ipv4Addr>::new();
-        builder.add_range(IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 10)));
-        builder.add_range(IpRange::new(Ipv4Addr::new(192, 168, 1, 0), Ipv4Addr::new(192, 168, 1, 10)));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(10, 0, 0, 0),
+            Ipv4Addr::new(10, 0, 0, 10),
+        ));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(192, 168, 1, 0),
+            Ipv4Addr::new(192, 168, 1, 10),
+        ));
         let set = builder.build();
         let starts: Vec<Ipv4Addr> = (&set).into_iter().map(|r| r.start()).collect();
-        assert_eq!(starts, vec![Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(192, 168, 1, 0)]);
+        assert_eq!(
+            starts,
+            vec![Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(192, 168, 1, 0)]
+        );
     }
 
     // cargo test ipset::tests::test_v4_iter_adapter_chain
@@ -3604,11 +3882,23 @@ mod tests {
     fn test_v4_iter_adapter_chain() {
         // Verifies that &IpSet chains with standard iterator adapters.
         let mut builder = IpSetBuilder::<Ipv4Addr>::new();
-        builder.add_range(IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 10)));
-        builder.add_range(IpRange::new(Ipv4Addr::new(10, 0, 1, 0), Ipv4Addr::new(10, 0, 1, 5)));
-        builder.add_range(IpRange::new(Ipv4Addr::new(192, 168, 1, 0), Ipv4Addr::new(192, 168, 1, 255)));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(10, 0, 0, 0),
+            Ipv4Addr::new(10, 0, 0, 10),
+        ));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(10, 0, 1, 0),
+            Ipv4Addr::new(10, 0, 1, 5),
+        ));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(192, 168, 1, 0),
+            Ipv4Addr::new(192, 168, 1, 255),
+        ));
         let set = builder.build();
-        let count = (&set).into_iter().filter(|r| r.start().octets()[0] == 10).count();
+        let count = (&set)
+            .into_iter()
+            .filter(|r| r.start().octets()[0] == 10)
+            .count();
         assert_eq!(count, 2);
     }
 
@@ -3776,8 +4066,14 @@ mod tests {
         builder.add_ipset(&other);
         let set = builder.build();
         assert_eq!(set.len(), 1);
-        assert_eq!(set.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(set.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 30));
+        assert_eq!(
+            set.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            set.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 30)
+        );
     }
 
     // cargo test ipset::tests::test_v6_add_ipset_empty
@@ -3844,8 +4140,14 @@ mod tests {
         builder.remove_ipset(&to_remove);
         let set = builder.build();
         assert_eq!(set.len(), 1);
-        assert_eq!(set.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11));
-        assert_eq!(set.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
+        assert_eq!(
+            set.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 11)
+        );
+        assert_eq!(
+            set.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20)
+        );
     }
 
     // cargo test ipset::tests::test_v6_remove_ipset_disjoint
@@ -3864,8 +4166,14 @@ mod tests {
         builder.remove_ipset(&to_remove);
         let set = builder.build();
         assert_eq!(set.len(), 1);
-        assert_eq!(set.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(set.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
+        assert_eq!(
+            set.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            set.ranges()[0].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20)
+        );
     }
 
     // cargo test ipset::tests::test_v6_remove_ipset_empty
@@ -3904,12 +4212,27 @@ mod tests {
         builder.remove_ipset(&to_remove);
         let set = builder.build();
         assert_eq!(set.len(), 3);
-        assert_eq!(set.ranges()[0].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0));
+        assert_eq!(
+            set.ranges()[0].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)
+        );
         assert_eq!(set.ranges()[0].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 9));
-        assert_eq!(set.ranges()[1].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21));
-        assert_eq!(set.ranges()[1].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 49));
-        assert_eq!(set.ranges()[2].start(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61));
-        assert_eq!(set.ranges()[2].end(), Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 100));
+        assert_eq!(
+            set.ranges()[1].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 21)
+        );
+        assert_eq!(
+            set.ranges()[1].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 49)
+        );
+        assert_eq!(
+            set.ranges()[2].start(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 61)
+        );
+        assert_eq!(
+            set.ranges()[2].end(),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 100)
+        );
     }
 
     // cargo test ipset::tests::test_v4_remove_ipset_exact

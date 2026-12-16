@@ -29,9 +29,8 @@ fn arb_ipv4_range() -> impl Strategy<Value = IpRange<Ipv4Addr>> {
 }
 
 fn arb_ipv4_prefix() -> impl Strategy<Value = IpPrefix<Ipv4Addr>> {
-    (any::<u32>(), 0u8..=32u8).prop_map(|(ip, mask)| {
-        IpPrefix::new(Ipv4Addr::from_bits(ip), mask).unwrap()
-    })
+    (any::<u32>(), 0u8..=32u8)
+        .prop_map(|(ip, mask)| IpPrefix::new(Ipv4Addr::from_bits(ip), mask).unwrap())
 }
 
 fn arb_ipv4_set() -> impl Strategy<Value = IpSet<Ipv4Addr>> {
@@ -76,9 +75,8 @@ fn arb_ipv6() -> impl Strategy<Value = Ipv6Addr> {
 }
 
 fn arb_ipv6_prefix() -> impl Strategy<Value = IpPrefix<Ipv6Addr>> {
-    (any::<u128>(), 0u8..=128u8).prop_map(|(ip, mask)| {
-        IpPrefix::new(Ipv6Addr::from_bits(ip), mask).unwrap()
-    })
+    (any::<u128>(), 0u8..=128u8)
+        .prop_map(|(ip, mask)| IpPrefix::new(Ipv6Addr::from_bits(ip), mask).unwrap())
 }
 
 fn arb_ipv6_range_full() -> impl Strategy<Value = IpRange<Ipv6Addr>> {
@@ -984,3 +982,28 @@ covers_props!(
     arb_ipv6_prefix,
     128
 );
+
+// ── Builder merging ───────────────────────────────────────────────────────────
+
+proptest! {
+    /// Merging as the builder grows never changes what it builds: a builder
+    /// that merges after almost every call matches one that never does.
+    #[test]
+    fn prop_builder_merging_never_changes_the_set(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv4_range()), 0..=64),
+        floor in 1usize..=8,
+    ) {
+        let mut eager = IpSetBuilder::<Ipv4Addr>::with_merge_floor(floor);
+        let mut lazy = IpSetBuilder::<Ipv4Addr>::with_merge_floor(usize::MAX);
+        for (add, range) in ops {
+            if add {
+                eager.add_range(range);
+                lazy.add_range(range);
+            } else {
+                eager.remove_range(range);
+                lazy.remove_range(range);
+            }
+        }
+        prop_assert_eq!(eager.build(), lazy.build());
+    }
+}

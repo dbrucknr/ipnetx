@@ -26,4 +26,3 @@ pub(crate) fn normalize<A: IpAddress>(mut ranges: Vec<IpRange<A>>) -> Vec<IpRang
     ranges.sort_unstable_by_key(|range| range.start());
     merge_sorted(ranges)
 }
-
