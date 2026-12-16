@@ -3711,6 +3711,28 @@ mod tests {
         assert!(a.is_superset_of(&empty));
     }
 
+    // A subset range that starts on the last address of the covering range:
+    // the skip step must not pass over a range that ends exactly there.
+    // cargo test ipset::tests::test_v4_subset_starts_at_end_of_covering_range
+    #[test]
+    fn test_v4_subset_starts_at_end_of_covering_range() {
+        let last = Ipv4Addr::new(10, 0, 0, 255);
+        let a = make_v4_set(last, last);
+        let b = make_v4_set(Ipv4Addr::new(10, 0, 0, 0), last);
+        assert!(a.is_subset_of(&b));
+        assert!(b.is_superset_of(&a));
+    }
+
+    // cargo test ipset::tests::test_v6_subset_starts_at_end_of_covering_range
+    #[test]
+    fn test_v6_subset_starts_at_end_of_covering_range() {
+        let last = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 50);
+        let a = make_v6_set(last, last);
+        let b = make_v6_set(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), last);
+        assert!(a.is_subset_of(&b));
+        assert!(b.is_superset_of(&a));
+    }
+
     // --- FromIterator ---
 
     // cargo test ipset::tests::test_v4_from_iter_ranges
