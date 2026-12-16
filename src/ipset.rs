@@ -22,9 +22,19 @@ use crate::{
 /// what its last merge left, and to at least a few thousand ranges, so a
 /// million additions of one prefix hold a few thousand ranges at most, not
 /// a million, and a side that collapses on merging gives back the memory
-/// it no longer needs. Merging keeps the cost of each call O(log n),
-/// amortized, and never changes the set that
+/// it no longer needs. Merging never changes the set that
 /// [`build`](IpSetBuilder::build) returns.
+///
+/// # Cost
+///
+/// Most `add_*` and `remove_*` calls append to a buffer in O(1). A call that
+/// fills its side's buffer instead sorts and merges it, which costs
+/// O(m log m) for a buffer of m ranges. The next merge is not due until at
+/// least m / 2 more calls have been made, so the cost per call is
+/// O(log m) amortized, where m stays within a constant factor of the
+/// side's distinct ranges (or the merge threshold of a few thousand,
+/// whichever is larger). [`build`](IpSetBuilder::build) then pays
+/// O((n + k) log(n + k)) for n buffered additions and k buffered removals.
 ///
 /// # Examples
 ///
@@ -120,10 +130,14 @@ impl<A: IpAddress> IpSetBuilder<A> {
         self.add_range(range);
     }
 
-    /// Removes a single IP address from the set.
+    /// Removes a single IP address from the built set.
     ///
-    /// If the address falls in the middle of a stored range, that range is
-    /// split into two. Has no effect if the address is not present.
+    /// The address is excluded from the result of
+    /// [`build`](IpSetBuilder::build) whether it is added before or after
+    /// this call: removals always win (see [`IpSetBuilder`]). If the address
+    /// falls inside an added range, that range is split into two at build
+    /// time. If the address is never added, the removal has no effect on
+    /// the result.
     pub fn remove_ip(&mut self, ip: A) {
         let range = IpRange::new(ip, ip);
         self.remove_range(range);
@@ -142,10 +156,17 @@ impl<A: IpAddress> IpSetBuilder<A> {
 
     /// Queues an address range for removal.
     ///
-    /// The removal is applied at [`build`](IpSetBuilder::build) time against the
-    /// fully merged add-set. This is O(1) amortized: removals are
-    /// accumulated, merged among themselves as they grow, and applied in a
-    /// single pass during `build()`.
+    /// The removal is applied at [`build`](IpSetBuilder::build) time against
+    /// the fully merged add-set, so it excludes the range's addresses
+    /// whether they are added before or after this call: removals always
+    /// win (see [`IpSetBuilder`]). Addresses that are never added are
+    /// unaffected.
+    ///
+    /// Removals are accumulated, merged among themselves as they grow, and
+    /// applied in a single pass during `build()`. Most calls are O(1); a
+    /// call that triggers a merge sorts the pending removals, so the cost is
+    /// O(log k) amortized for k pending removal ranges (see
+    /// [Cost](IpSetBuilder#cost)).
     ///
     /// Invalid ranges (`start > end`) are silently ignored.
     pub fn remove_range(&mut self, range: IpRange<A>) {
@@ -162,7 +183,8 @@ impl<A: IpAddress> IpSetBuilder<A> {
         self.add_range(range);
     }
 
-    /// Removes all addresses covered by `prefix` from the set.
+    /// Removes all addresses covered by `prefix` from the built set,
+    /// whether they are added before or after this call.
     ///
     /// Equivalent to `remove_range(prefix.to_range())`.
     pub fn remove_prefix(&mut self, prefix: IpPrefix<A>) {
@@ -199,11 +221,12 @@ impl<A: IpAddress> IpSetBuilder<A> {
         }
     }
 
-    /// Removes all addresses in `other` from this builder.
+    /// Removes all addresses in `other` from the built set.
     ///
     /// Equivalent to calling [`remove_range`](IpSetBuilder::remove_range) for
-    /// each range in `other`. Has no effect for addresses not currently in
-    /// the builder.
+    /// each range in `other`. Like every removal, it applies to addresses
+    /// added both before and after this call (removals always win), and
+    /// addresses that are never added are unaffected.
     ///
     /// # Examples
     ///
@@ -1284,6 +1307,48 @@ mod tests {
         builder.remove_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
         let ipset = builder.build();
         assert_eq!(ipset.len(), 1);
+    }
+
+    // cargo test ipset::tests::test_remove_before_add_still_removes
+    #[test]
+    fn test_remove_before_add_still_removes() {
+        // Removals win regardless of call order: removing first and adding
+        // later still excludes the address.
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.remove_ip(Ipv4Addr::new(10, 0, 0, 5));
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 10),
+        ));
+        builder.remove_ipset(&IpSet::new(vec![IpRange::new(
+            Ipv4Addr::new(10, 0, 0, 20),
+            Ipv4Addr::new(10, 0, 0, 20),
+        )]));
+        builder.add_ip(Ipv4Addr::new(10, 0, 0, 20));
+        let ipset = builder.build();
+        assert!(!ipset.contains_ip(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(!ipset.contains_ip(Ipv4Addr::new(10, 0, 0, 20)));
+        assert_eq!(ipset.count(), 9);
+    }
+
+    // cargo test ipset::tests::test_v6_remove_before_add_still_removes
+    #[test]
+    fn test_v6_remove_before_add_still_removes() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        builder.remove_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 5));
+        builder.add_range(IpRange::new(
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 10),
+        ));
+        builder.remove_ipset(&IpSet::new(vec![IpRange::new(
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20),
+            Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20),
+        )]));
+        builder.add_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20));
+        let ipset = builder.build();
+        assert!(!ipset.contains_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 5)));
+        assert!(!ipset.contains_ip(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 20)));
+        assert_eq!(ipset.count(), 9);
     }
 
     // --- Add IP: merging ---

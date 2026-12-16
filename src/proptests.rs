@@ -851,7 +851,7 @@ proptest! {
             let start = w[1].start().to_bits();
             // end < u128::MAX here (there can be no next range if end were u128::MAX)
             prop_assert!(
-                end.checked_add(1).map_or(false, |n| n < start),
+                end.checked_add(1).is_some_and(|n| n < start),
                 "ranges not properly separated: prev_end={end} next_start={start}"
             );
         }

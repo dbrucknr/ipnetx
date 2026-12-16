@@ -317,8 +317,9 @@ fn bench_count(c: &mut Criterion) {
 ///
 /// Each run adds `size` ranges in reverse order (forcing real sort work) and
 /// removes `size / 2` ranges covering the upper half of the add space.
-/// Demonstrates the lazy-removal path: all `remove_range` calls are O(1) and
-/// the subtraction is resolved in one pass during `build()`.
+/// Demonstrates the lazy-removal path: `remove_range` calls are O(log k)
+/// amortized (mostly O(1) appends, with periodic in-place merges) and the
+/// subtraction is resolved in one pass during `build()`.
 fn bench_build_with_removals(c: &mut Criterion) {
     let mut group = c.benchmark_group("build_with_removals");
     for &size in &[100u32, 1_000, 10_000] {
