@@ -21,8 +21,10 @@ use crate::{
 /// (additions and removals) is merged in place whenever it grows to twice
 /// what its last merge left, and to at least a few thousand ranges, so a
 /// million additions of one prefix hold a few thousand ranges at most, not
-/// a million. Merging keeps the cost of each call O(log n), amortized, and
-/// never changes the set that [`build`](IpSetBuilder::build) returns.
+/// a million, and a side that collapses on merging gives back the memory
+/// it no longer needs. Merging keeps the cost of each call O(log n),
+/// amortized, and never changes the set that
+/// [`build`](IpSetBuilder::build) returns.
 ///
 /// # Examples
 ///
@@ -73,6 +75,9 @@ impl<A: IpAddress> Pending<A> {
         if self.ranges.len() >= self.merge_at {
             self.ranges = normalize(std::mem::take(&mut self.ranges));
             self.merge_at = self.ranges.len().saturating_mul(2).max(self.floor);
+            // Normalizing keeps the input's allocation, so a buffer that
+            // collapsed would hold its old size until the next merge.
+            self.ranges.shrink_to(self.merge_at);
         }
     }
 }
@@ -940,6 +945,22 @@ mod tests {
         assert!(set.contains_ip(Ipv4Addr::new(10, 0, 0, 2)));
     }
 
+    // cargo test ipset::tests::test_collapsed_buffer_releases_its_memory
+    #[test]
+    fn test_collapsed_buffer_releases_its_memory() {
+        // 65 535 hosts two apart grow the buffer well past the floor; one
+        // covering /0 then collapses it to a single range, and the spare
+        // allocation must go with it.
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        for index in 0..65_535_u32 {
+            builder.add_ip(Ipv4Addr::from(index * 2));
+        }
+        builder.add_prefix(IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap());
+        assert_eq!(builder.adds.ranges.len(), 1);
+        assert!(builder.adds.ranges.capacity() <= MERGE_FLOOR);
+        assert_eq!(builder.adds.merge_at, MERGE_FLOOR);
+    }
+
     // cargo test ipset::tests::test_distinct_ranges_are_all_kept
     #[test]
     fn test_distinct_ranges_are_all_kept() {
@@ -951,7 +972,9 @@ mod tests {
         let mut builder = IpSetBuilder::<Ipv4Addr>::new();
         for host in &hosts {
             builder.add_ip(*host);
-            assert!(builder.adds.ranges.len() <= (hosts.len() * 2).max(MERGE_FLOOR));
+            let bound = (hosts.len() * 2).max(MERGE_FLOOR);
+            assert!(builder.adds.ranges.len() <= bound);
+            assert!(builder.adds.ranges.capacity() <= bound * 2);
         }
         let set = builder.build();
         assert_eq!(set.len(), hosts.len());
