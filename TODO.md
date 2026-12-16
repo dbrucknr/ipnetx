@@ -108,7 +108,7 @@ route analysis, threat intelligence ingestion, and network auditing.
 ### Priority 1 — correctness debt
 
 - **Fix `difference()` to O(m+n)** ✅ — replaced the O(m×n) `subtract_range` loop with a two-pointer walk matching the approach used in `intersection()`.
-- **`count()` overflow on full IPv6 space** — `count()` returns `u128` but the full IPv6 space has 2^128 addresses, which doesn't fit. The internal `end - start + 1` overflows: panics in debug mode, wraps silently to 0 in release. Options: `saturating_count() -> u128`, returning `Option<u128>`, or a checked variant. Discovered when writing `test_v6_count_full_space`.
+- **`count()` overflow on full IPv6 space** ✅ — the full IPv6 space has 2^128 addresses, one more than `u128::MAX`. `count()` now saturates at `u128::MAX` for that set, and `count_checked()` returns `None`; both behaviours are documented.
 
 ### Priority 2 — ecosystem reach
 
@@ -120,7 +120,7 @@ route analysis, threat intelligence ingestion, and network auditing.
 - **`PartialOrd` / `Ord` on `IpRange` and `IpPrefix`** — these types have a natural ordering by start address but the traits are not implemented. Needed to sort a `Vec<IpRange>` without a custom comparator or use them in a `BTreeSet`.
 - **Builder introspection** — `IpSetBuilder` is append-only until `build()` is called. A `len()` or `is_empty()` on the builder would occasionally be useful without requiring a full `build()`.
 - **`IpSet::from_ranges` bypass** — callers that already hold a sorted, non-overlapping `Vec<IpRange<A>>` (e.g. from their own parser or a deserialized wire format) have no way to skip the normalize cost inside `build()`. A `from_ranges_unchecked` or a debug-asserted `from_ranges` would remove that friction for ecosystem crates like `routemap`.
-- **Document `remove_range` O(n·k) cost** ✅ — resolved by lazy removal: `remove_range` is now O(1) and `build()` resolves all removals in a single O((n + k) log(n + k)) pass.
+- **Document `remove_range` O(n·k) cost** ✅ — resolved by lazy removal: `remove_range` is now O(log k) amortized (an O(1) append, plus periodic in-place merges that bound builder memory) and `build()` resolves all removals in a single O((n + k) log(n + k)) pass.
 
 ### Priority 4 - invariants + correctness
 

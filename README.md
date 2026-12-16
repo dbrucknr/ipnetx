@@ -5,7 +5,7 @@ IP address range, prefix, and set operations for IPv4 and IPv6.
 [![Crates.io](https://img.shields.io/crates/v/ipnetx.svg)](https://crates.io/crates/ipnetx)
 [![Docs.rs](https://docs.rs/ipnetx/badge.svg)](https://docs.rs/ipnetx/latest/ipnetx/)
 [![Rust 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)](https://www.rust-lang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/dbrucknr/ipnetx/blob/main/LICENSE)
 [![codecov](https://codecov.io/gh/dbrucknr/ipnetx/graph/badge.svg)](https://codecov.io/gh/dbrucknr/ipnetx)
 [![CI](https://github.com/dbrucknr/ipnetx/actions/workflows/ci.yml/badge.svg)](https://github.com/dbrucknr/ipnetx/actions/workflows/ci.yml)
 
@@ -533,6 +533,33 @@ assert!(!usable.contains_ip(Ipv4Addr::new(10, 0, 0, 1)));  // reserved
 assert!(usable.contains_ip(Ipv4Addr::new(10, 0, 1, 1)));   // still usable
 ```
 
+### Removals always win, in any order
+
+The builder does not apply calls one at a time. It collects additions and
+removals separately, and `build()` returns `union(adds) − union(removes)`.
+The order of `add_*` and `remove_*` calls therefore does not matter: a removal
+excludes its addresses even if they are added *after* the removal, and an
+address that has been removed cannot be added back through the same builder.
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::prefix::IpPrefix;
+use ipnetx::ipset::IpSetBuilder;
+
+let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+builder.remove_ip(Ipv4Addr::new(10, 0, 0, 1)); // removed before it is added
+builder.add_prefix(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).unwrap());
+builder.add_ip(Ipv4Addr::new(10, 0, 0, 1));    // re-adding does not undo it
+
+let set = builder.build();
+assert!(!set.contains_ip(Ipv4Addr::new(10, 0, 0, 1)));
+assert!(set.contains_ip(Ipv4Addr::new(10, 0, 0, 2)));
+```
+
+If you need "add after remove" semantics, build the intermediate set first and
+start a new builder from it with `add_ipset`, or combine finished sets with
+`union` and `difference`.
+
 ### Membership queries
 
 ```rust
@@ -763,7 +790,11 @@ assert_eq!(a.union(&c).len(), 1); // merges into 0.0.0.0/0
 ### Cardinality and subset tests
 
 **`count()`** returns the total number of individual IP addresses in the set
-as a `u128` (large enough to represent an entire IPv6 address space exactly):
+as a `u128`. That holds the count of every IPv4 set and every IPv6 set except
+one: the entire IPv6 address space has 2¹²⁸ addresses, one more than
+`u128::MAX`. For that set `count()` saturates at `u128::MAX`, and
+**`count_checked()`** returns `None` (it returns `Some(n)` for every other
+set):
 
 ```rust
 use std::net::Ipv4Addr;
@@ -777,6 +808,19 @@ let set = b.build();
 
 assert_eq!(set.count(), 15);
 assert_eq!(set.len(), 2);  // two ranges, but 15 addresses total
+```
+
+```rust
+use std::net::Ipv6Addr;
+use ipnetx::ipset::IpSetBuilder;
+use ipnetx::prefix::IpPrefix;
+
+let mut b = IpSetBuilder::<Ipv6Addr>::new();
+b.add_prefix(IpPrefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap()); // ::/0
+let all = b.build();
+
+assert_eq!(all.count(), u128::MAX);   // saturated: the true count is 2^128
+assert_eq!(all.count_checked(), None); // overflow is detectable
 ```
 
 **`is_subset_of`** and **`is_superset_of`** — test containment between sets.
@@ -844,13 +888,22 @@ benchmark harness asserts the stored-range count.
 | `contains_ip` | O(log n) | ~5.5 ns | ~8.9 ns | ~14.2 ns | ~1.6× per 10× more ranges — the log growth is visible but tiny |
 | `contains_prefix` (IPv4) | O(log n) | ~6.8 ns | ~10.1 ns | ~15.8 ns | Same binary search as `contains_ip`, plus one prefix → range conversion |
 | `contains_prefix` (IPv6) | O(log n) | ~18 ns | ~21 ns | ~27 ns | 128-bit comparisons cost more than IPv4, same growth shape |
-| `build` (adds only) | O(n log n) | ~580 ns | ~3.3 µs | ~30 µs | ~5–9× per 10× more ranges (input is reverse-sorted, so real sort work) |
-| `build` (with removals) | O((n+k) log(n+k)) | ~1.3 µs | ~7.0 µs | ~63 µs | ~2× over adds-only for a 50% removal rate; removals are O(1) at call time |
+| `build` (adds only) | O(n log n) | ~580 ns | ~3.3 µs | ~30 µs | ~5–9× per 10× more ranges (input is reverse-sorted, so real sort work); times include the `add_range` calls |
+| `build` (with removals) | O((n+k) log(n+k)) | ~1.3 µs | ~7.0 µs | ~63 µs | ~2× over adds-only for a 50% removal rate; times include the `add_range` / `remove_range` calls |
 | `union` | O(m + n) | ~520 ns | ~4.3 µs | ~45 µs | Linear: ~10× per 10× more ranges |
 | `intersection` | O(m + n) | ~420 ns | ~2.6 µs | ~25 µs | Linear two-pointer walk |
 | `difference` | O(m + n) | ~390 ns | ~1.9 µs | ~18 µs | Linear two-pointer walk |
 | `complement` | O(n) | ~350 ns | ~1.3 µs | ~13 µs | Single pass over stored ranges |
 | `count` | O(n) | ~125 ns | ~1.2 µs | ~12 µs | Single summation pass |
+
+The complexity shown for `build` is the cost of the `build()` call itself, for
+n buffered additions and k buffered removals. Each `add_*` / `remove_*` call
+before it is O(log m) *amortized*, where m is the size of that side's buffer:
+most calls are an O(1) append, but a call that fills the buffer sorts and
+merges it in place (O(m log m)), and the next such merge is at least m / 2
+calls away. The buffer stays within a constant factor of the distinct ranges
+on that side (or a merge threshold of a few thousand ranges, whichever is
+larger), which is what keeps builder memory bounded.
 
 `contains_prefix` is a clarity-oriented convenience over
 `contains_range(prefix.to_range())`; the two benchmark identically, so choose
@@ -946,4 +999,4 @@ Full documentation is available on [docs.rs/ipnetx](https://docs.rs/ipnetx).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/dbrucknr/ipnetx/blob/main/LICENSE).

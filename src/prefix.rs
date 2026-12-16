@@ -28,8 +28,30 @@ pub struct IpPrefix<A: IpAddress> {
 
 /// Error returned by [`IpPrefix::new`] when the mask exceeds the address
 /// bit width (`> 32` for IPv4, `> 128` for IPv6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Implements [`std::error::Error`], so it propagates with `?` into
+/// `Box<dyn Error>` and other error types.
+///
+/// # Examples
+///
+/// ```
+/// use std::net::Ipv4Addr;
+/// use ipnetx::prefix::{InvalidPrefixLen, IpPrefix};
+///
+/// let err = IpPrefix::new(Ipv4Addr::LOCALHOST, 33).unwrap_err();
+/// assert_eq!(err, InvalidPrefixLen);
+/// assert_eq!(err.to_string(), "prefix length exceeds the address width");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InvalidPrefixLen;
+
+impl std::fmt::Display for InvalidPrefixLen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prefix length exceeds the address width")
+    }
+}
+
+impl std::error::Error for InvalidPrefixLen {}
 
 /// Error returned when parsing an [`IpPrefix`] from a string fails.
 ///
@@ -307,6 +329,36 @@ mod tests {
     #[test]
     fn test_v6_prefix_new_invalid_mask() {
         assert!(IpPrefix::<Ipv6Addr>::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 129).is_err());
+    }
+
+    // cargo test prefix::tests::test_v4_invalid_prefix_len_is_error
+    #[test]
+    fn test_v4_invalid_prefix_len_is_error() {
+        fn make(mask: u8) -> Result<IpPrefix<Ipv4Addr>, Box<dyn std::error::Error>> {
+            Ok(IpPrefix::new(Ipv4Addr::LOCALHOST, mask)?)
+        }
+        assert!(make(32).is_ok());
+        let err = make(33).unwrap_err();
+        assert_eq!(err.to_string(), "prefix length exceeds the address width");
+        assert_eq!(
+            err.downcast_ref::<InvalidPrefixLen>(),
+            Some(&InvalidPrefixLen)
+        );
+    }
+
+    // cargo test prefix::tests::test_v6_invalid_prefix_len_is_error
+    #[test]
+    fn test_v6_invalid_prefix_len_is_error() {
+        fn make(mask: u8) -> Result<IpPrefix<Ipv6Addr>, Box<dyn std::error::Error>> {
+            Ok(IpPrefix::new(Ipv6Addr::LOCALHOST, mask)?)
+        }
+        assert!(make(128).is_ok());
+        let err = make(129).unwrap_err();
+        assert_eq!(err.to_string(), "prefix length exceeds the address width");
+        assert_eq!(
+            err.downcast_ref::<InvalidPrefixLen>(),
+            Some(&InvalidPrefixLen)
+        );
     }
 
     // --- Contains ---
