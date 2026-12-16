@@ -307,10 +307,19 @@ impl<A: IpAddress> FromIterator<IpPrefix<A>> for IpSetBuilder<A> {
 
 /// An immutable, normalized set of IP addresses.
 ///
-/// An `IpSet` is always constructed through [`IpSetBuilder::build`], which
-/// guarantees that the internal ranges are sorted by start address,
-/// non-overlapping, and non-adjacent. This invariant enables O(log n)
-/// membership queries via binary search.
+/// An `IpSet` is constructed through [`IpSetBuilder::build`] (or by
+/// collecting ranges or prefixes, which uses the builder), which guarantees
+/// that the internal ranges are sorted by start address, non-overlapping,
+/// and non-adjacent. [`IpSet::from_sorted_ranges`] accepts ranges that
+/// already meet this invariant and checks rather than re-establishes it.
+/// This invariant enables O(log n) membership queries via binary search.
+///
+/// Because the representation is canonical, two sets holding the same
+/// addresses are `==` and hash alike, so sets can be `HashMap` keys. The
+/// set operations are also available as operators on references, as with
+/// [`BTreeSet`](std::collections::BTreeSet): `&a | &b`, `&a & &b`, `&a - &b`,
+/// `&a ^ &b`, and `!&a`. [`Display`](std::fmt::Display) prints the ranges as
+/// `{start..end, ...}`.
 ///
 /// # Examples
 ///
@@ -326,7 +335,7 @@ impl<A: IpAddress> FromIterator<IpPrefix<A>> for IpSetBuilder<A> {
 /// assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
 /// assert!(!set.contains_ip(Ipv4Addr::new(192, 168, 1, 1)));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IpSet<A: IpAddress> {
     ranges: Vec<IpRange<A>>,
 }
@@ -908,6 +917,516 @@ impl<A: IpAddress> IntoIterator for IpSet<A> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.ranges.into_iter()
+    }
+}
+
+// ── Symmetric difference and construction from normalized input ──────────────
+
+impl<A: IpAddress> IpSet<A> {
+    /// Returns a new set containing every address that is in exactly one of
+    /// `self` and `other` (A △ B).
+    ///
+    /// Equal to `(a − b) ∪ (b − a)`, but computed in a single O(m + n) pass
+    /// over both sets, with no intermediate sets. The result is normalized:
+    /// pieces from `self` and `other` that touch end to end are merged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+    /// let before: IpSet<Ipv4Addr> = [r(0, 99)].into_iter().collect();
+    /// let after: IpSet<Ipv4Addr> = [r(50, 149)].into_iter().collect();
+    ///
+    /// // What changed: dropped 10.0.0.0–49, added 10.0.0.100–149.
+    /// let changed = before.symmetric_difference(&after);
+    /// assert_eq!(changed.ranges(), &[r(0, 49), r(100, 149)]);
+    /// ```
+    #[must_use]
+    pub fn symmetric_difference(&self, other: &IpSet<A>) -> IpSet<A> {
+        // Two-pointer walk — O(m + n). `a` and `b` hold what is left of the
+        // current range on each side (a range is trimmed from the front as
+        // its overlap with the other side is cut away). Each step emits the
+        // part of the earlier-starting range that lies before the other one,
+        // drops the overlap, and keeps whichever range reaches further.
+        //
+        // Overflow notes:
+        //   `hi_start - 1` is only computed when `lo_start < hi_start`, so
+        //     hi_start >= 1.
+        //   `min_end + 1` is only computed when one range ends strictly after
+        //     the other, so min_end < max_end <= the family's maximum.
+        let mut result: Vec<IpRange<A>> =
+            Vec::with_capacity(self.ranges.len() + other.ranges.len());
+        let mut xs = self
+            .ranges
+            .iter()
+            .map(|r| (r.start().to_u128(), r.end().to_u128()));
+        let mut ys = other
+            .ranges
+            .iter()
+            .map(|r| (r.start().to_u128(), r.end().to_u128()));
+        let mut a = xs.next();
+        let mut b = ys.next();
+
+        loop {
+            match (a, b) {
+                (None, None) => break,
+                (Some(x), None) => {
+                    push_merged(&mut result, x);
+                    a = xs.next();
+                }
+                (None, Some(y)) => {
+                    push_merged(&mut result, y);
+                    b = ys.next();
+                }
+                (Some(x), Some(y)) if x.1 < y.0 => {
+                    push_merged(&mut result, x);
+                    a = xs.next();
+                }
+                (Some(x), Some(y)) if y.1 < x.0 => {
+                    push_merged(&mut result, y);
+                    b = ys.next();
+                }
+                (Some(x), Some(y)) => {
+                    // The ranges overlap on [max(starts), min(ends)].
+                    let (lo_start, hi_start) = (x.0.min(y.0), x.0.max(y.0));
+                    if lo_start < hi_start {
+                        push_merged(&mut result, (lo_start, hi_start - 1));
+                    }
+                    if x.1 < y.1 {
+                        b = Some((x.1 + 1, y.1));
+                        a = xs.next();
+                    } else if y.1 < x.1 {
+                        a = Some((y.1 + 1, x.1));
+                        b = ys.next();
+                    } else {
+                        a = xs.next();
+                        b = ys.next();
+                    }
+                }
+            }
+        }
+
+        IpSet::new(result)
+    }
+
+    /// Builds a set from ranges that are already normalized, checking the
+    /// invariant instead of re-establishing it.
+    ///
+    /// `ranges` must be exactly what [`ranges`](IpSet::ranges) would return
+    /// for some set: every range valid (`start <= end`), sorted by start
+    /// address, non-overlapping, and non-adjacent (at least one address
+    /// between consecutive ranges). This is the case for ranges taken from
+    /// another `IpSet`, or read back from storage that wrote them out in
+    /// order.
+    ///
+    /// The check is a single O(n) pass with no sort and no allocation; the
+    /// vector is kept as the set's storage. Use
+    /// [`IpSetBuilder`] (or `collect()`) for input in any other shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NotNormalized`] describing the first offending range if the
+    /// input breaks the invariant.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::{IpSet, NotNormalized};
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+    ///
+    /// let set = IpSet::from_sorted_ranges(vec![r(0, 9), r(20, 29)]).unwrap();
+    /// assert_eq!(set.len(), 2);
+    ///
+    /// // Round-trips any set's ranges.
+    /// assert_eq!(IpSet::from_sorted_ranges(set.ranges().to_vec()), Ok(set));
+    ///
+    /// // 10.0.0.9 and 10.0.0.10 touch, so these two ranges should be one.
+    /// assert_eq!(
+    ///     IpSet::from_sorted_ranges(vec![r(0, 9), r(10, 19)]),
+    ///     Err(NotNormalized::Adjacent { index: 1 }),
+    /// );
+    /// ```
+    pub fn from_sorted_ranges(ranges: Vec<IpRange<A>>) -> Result<IpSet<A>, NotNormalized> {
+        for (index, range) in ranges.iter().enumerate() {
+            if !range.is_valid() {
+                return Err(NotNormalized::InvalidRange { index });
+            }
+            if index == 0 {
+                continue;
+            }
+            // `prev` was checked valid on the previous iteration.
+            let prev = &ranges[index - 1];
+            let start = range.start().to_u128();
+            let prev_end = prev.end().to_u128();
+            if range.start() < prev.start() {
+                return Err(NotNormalized::Unsorted { index });
+            }
+            if start <= prev_end {
+                return Err(NotNormalized::Overlapping { index });
+            }
+            // start > prev_end here, so `start - 1` cannot underflow.
+            if start - 1 == prev_end {
+                return Err(NotNormalized::Adjacent { index });
+            }
+        }
+        Ok(IpSet::new(ranges))
+    }
+}
+
+/// Appends `(start, end)` to `ranges`, which is sorted and ends before
+/// `start`, merging it into the last range if the two touch.
+fn push_merged<A: IpAddress>(ranges: &mut Vec<IpRange<A>>, (start, end): (u128, u128)) {
+    if let Some(last) = ranges.last_mut() {
+        // The caller guarantees last.end < start, so `start - 1` cannot
+        // underflow.
+        if last.end().to_u128() == start - 1 {
+            *last = IpRange::new(last.start(), A::from_u128(end));
+            return;
+        }
+    }
+    ranges.push(IpRange::new(A::from_u128(start), A::from_u128(end)));
+}
+
+/// Error returned by [`IpSet::from_sorted_ranges`] when the input is not
+/// already normalized.
+///
+/// Each variant carries the `index` of the first range that breaks the
+/// invariant; for the ordering variants that range is compared with the one
+/// before it (`index - 1`).
+///
+/// # Variants at a glance
+///
+/// | Input (IPv4, abbreviated) | Variant |
+/// |---|---|
+/// | `[10.0.0.9..10.0.0.0]` (start > end) | `InvalidRange { index: 0 }` |
+/// | `[10.0.0.20..10.0.0.29, 10.0.0.0..10.0.0.9]` | `Unsorted { index: 1 }` |
+/// | `[10.0.0.0..10.0.0.9, 10.0.0.5..10.0.0.19]` | `Overlapping { index: 1 }` |
+/// | `[10.0.0.0..10.0.0.9, 10.0.0.10..10.0.0.19]` | `Adjacent { index: 1 }` |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NotNormalized {
+    /// The range at `index` has `start > end`.
+    InvalidRange {
+        /// Position of the offending range in the input.
+        index: usize,
+    },
+    /// The range at `index` starts before the range before it.
+    Unsorted {
+        /// Position of the offending range in the input.
+        index: usize,
+    },
+    /// The range at `index` starts inside the range before it.
+    Overlapping {
+        /// Position of the offending range in the input.
+        index: usize,
+    },
+    /// The range at `index` starts right after the range before it ends, so
+    /// the two should have been merged into one.
+    Adjacent {
+        /// Position of the offending range in the input.
+        index: usize,
+    },
+}
+
+impl NotNormalized {
+    /// Position of the first range in the input that breaks the invariant.
+    #[must_use]
+    pub fn index(&self) -> usize {
+        match *self {
+            Self::InvalidRange { index }
+            | Self::Unsorted { index }
+            | Self::Overlapping { index }
+            | Self::Adjacent { index } => index,
+        }
+    }
+}
+
+impl std::fmt::Display for NotNormalized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRange { index } => write!(f, "range {index} has start > end"),
+            Self::Unsorted { index } => {
+                write!(f, "range {index} starts before the range before it")
+            }
+            Self::Overlapping { index } => {
+                write!(f, "range {index} overlaps the range before it")
+            }
+            Self::Adjacent { index } => {
+                write!(f, "range {index} is adjacent to the range before it")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotNormalized {}
+
+// ── Standard trait implementations ───────────────────────────────────────────
+
+impl<A: IpAddress> Default for IpSet<A> {
+    /// Returns the empty set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    ///
+    /// let set = IpSet::<Ipv4Addr>::default();
+    /// assert!(set.is_empty());
+    /// ```
+    fn default() -> Self {
+        IpSet::new(Vec::new())
+    }
+}
+
+impl<A: IpAddress> std::fmt::Display for IpSet<A> {
+    /// Formats the set as its ranges, in ascending order, between braces:
+    /// `{start..end, start..end}`. Each range uses [`IpRange`]'s
+    /// [`Display`](std::fmt::Display) form. The empty set prints as `{}`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let set: IpSet<Ipv4Addr> = [
+    ///     "192.168.0.0/16".parse::<IpPrefix<Ipv4Addr>>().unwrap(),
+    ///     "10.0.0.0/24".parse().unwrap(),
+    /// ]
+    /// .into_iter()
+    /// .collect();
+    ///
+    /// assert_eq!(
+    ///     set.to_string(),
+    ///     "{10.0.0.0..10.0.0.255, 192.168.0.0..192.168.255.255}"
+    /// );
+    /// assert_eq!(IpSet::<Ipv4Addr>::default().to_string(), "{}");
+    /// ```
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("{")?;
+        for (i, range) in self.ranges.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{range}")?;
+        }
+        f.write_str("}")
+    }
+}
+
+impl<A: IpAddress> FromIterator<IpRange<A>> for IpSet<A> {
+    /// Builds a normalized set from ranges in any order, through an
+    /// [`IpSetBuilder`]. Invalid ranges (`start > end`) are ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let set: IpSet<Ipv4Addr> = [
+    ///     IpRange::new(Ipv4Addr::new(10, 0, 1, 0), Ipv4Addr::new(10, 0, 1, 255)),
+    ///     IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255)),
+    /// ]
+    /// .into_iter()
+    /// .collect();
+    /// assert_eq!(set.len(), 1); // adjacent, so merged
+    /// ```
+    fn from_iter<I: IntoIterator<Item = IpRange<A>>>(iter: I) -> Self {
+        iter.into_iter().collect::<IpSetBuilder<A>>().build()
+    }
+}
+
+impl<A: IpAddress> FromIterator<IpPrefix<A>> for IpSet<A> {
+    /// Builds a normalized set from prefixes in any order, through an
+    /// [`IpSetBuilder`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let set: IpSet<Ipv4Addr> = ["10.0.0.0/8", "192.168.0.0/16"]
+    ///     .iter()
+    ///     .map(|s| s.parse::<IpPrefix<Ipv4Addr>>().unwrap())
+    ///     .collect();
+    /// assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
+    /// assert_eq!(set.len(), 2);
+    /// ```
+    fn from_iter<I: IntoIterator<Item = IpPrefix<A>>>(iter: I) -> Self {
+        iter.into_iter().collect::<IpSetBuilder<A>>().build()
+    }
+}
+
+impl<A: IpAddress> Extend<IpRange<A>> for IpSetBuilder<A> {
+    /// Adds every range from `iter`, as [`add_range`](IpSetBuilder::add_range)
+    /// does. Invalid ranges (`start > end`) are ignored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSetBuilder;
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+    /// builder.extend([
+    ///     IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 9)),
+    ///     IpRange::new(Ipv4Addr::new(10, 0, 0, 20), Ipv4Addr::new(10, 0, 0, 29)),
+    /// ]);
+    /// assert_eq!(builder.build().len(), 2);
+    /// ```
+    fn extend<I: IntoIterator<Item = IpRange<A>>>(&mut self, iter: I) {
+        for range in iter {
+            self.add_range(range);
+        }
+    }
+}
+
+impl<A: IpAddress> Extend<IpPrefix<A>> for IpSetBuilder<A> {
+    /// Adds every prefix from `iter`, as
+    /// [`add_prefix`](IpSetBuilder::add_prefix) does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSetBuilder;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+    /// builder.extend(["10.0.0.0/8", "192.168.0.0/16"].map(|s| s.parse::<IpPrefix<Ipv4Addr>>().unwrap()));
+    /// let set = builder.build();
+    /// assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 1)));
+    /// ```
+    fn extend<I: IntoIterator<Item = IpPrefix<A>>>(&mut self, iter: I) {
+        for prefix in iter {
+            self.add_prefix(prefix);
+        }
+    }
+}
+
+// ── Operators ────────────────────────────────────────────────────────────────
+//
+// As with `std::collections::BTreeSet`, the operators take both operands by
+// reference and return a new set, so neither input is consumed.
+
+impl<A: IpAddress> std::ops::BitOr<&IpSet<A>> for &IpSet<A> {
+    type Output = IpSet<A>;
+
+    /// Returns `self ∪ rhs`, the same as [`IpSet::union`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let a: IpSet<Ipv4Addr> = ["10.0.0.0/24".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// let b: IpSet<Ipv4Addr> = ["10.0.1.0/24".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// assert_eq!(&a | &b, a.union(&b));
+    /// assert_eq!((&a | &b).to_string(), "{10.0.0.0..10.0.1.255}");
+    /// ```
+    fn bitor(self, rhs: &IpSet<A>) -> IpSet<A> {
+        self.union(rhs)
+    }
+}
+
+impl<A: IpAddress> std::ops::BitAnd<&IpSet<A>> for &IpSet<A> {
+    type Output = IpSet<A>;
+
+    /// Returns `self ∩ rhs`, the same as [`IpSet::intersection`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let a: IpSet<Ipv4Addr> = ["10.0.0.0/8".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// let b: IpSet<Ipv4Addr> = ["10.0.0.0/24".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// assert_eq!(&a & &b, b);
+    /// ```
+    fn bitand(self, rhs: &IpSet<A>) -> IpSet<A> {
+        self.intersection(rhs)
+    }
+}
+
+impl<A: IpAddress> std::ops::Sub<&IpSet<A>> for &IpSet<A> {
+    type Output = IpSet<A>;
+
+    /// Returns `self ∖ rhs`, the same as [`IpSet::difference`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let a: IpSet<Ipv4Addr> = ["10.0.0.0/24".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// let b: IpSet<Ipv4Addr> = ["10.0.0.128/25".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// assert_eq!((&a - &b).to_string(), "{10.0.0.0..10.0.0.127}");
+    /// ```
+    fn sub(self, rhs: &IpSet<A>) -> IpSet<A> {
+        self.difference(rhs)
+    }
+}
+
+impl<A: IpAddress> std::ops::BitXor<&IpSet<A>> for &IpSet<A> {
+    type Output = IpSet<A>;
+
+    /// Returns `self △ rhs`, the same as [`IpSet::symmetric_difference`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let a: IpSet<Ipv4Addr> = ["10.0.0.0/24".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// let b: IpSet<Ipv4Addr> = ["10.0.0.128/25".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// assert_eq!((&a ^ &b).to_string(), "{10.0.0.0..10.0.0.127}");
+    /// assert!((&a ^ &a).is_empty());
+    /// ```
+    fn bitxor(self, rhs: &IpSet<A>) -> IpSet<A> {
+        self.symmetric_difference(rhs)
+    }
+}
+
+impl<A: IpAddress> std::ops::Not for &IpSet<A> {
+    type Output = IpSet<A>;
+
+    /// Returns every address not in `self`, the same as
+    /// [`IpSet::complement`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSet;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let a: IpSet<Ipv4Addr> = ["128.0.0.0/1".parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect();
+    /// assert_eq!((!&a).to_string(), "{0.0.0.0..127.255.255.255}");
+    /// assert_eq!(!&!&a, a);
+    /// ```
+    fn not(self) -> IpSet<A> {
+        self.complement()
     }
 }
 
@@ -4330,5 +4849,486 @@ mod tests {
         assert_eq!(set.ranges()[1].end(), Ipv4Addr::new(10, 0, 0, 49));
         assert_eq!(set.ranges()[2].start(), Ipv4Addr::new(10, 0, 0, 61));
         assert_eq!(set.ranges()[2].end(), Ipv4Addr::new(10, 0, 0, 255));
+    }
+    // --- Symmetric difference ---
+
+    fn v4(ranges: &[(u32, u32)]) -> IpSet<Ipv4Addr> {
+        ranges
+            .iter()
+            .map(|&(s, e)| IpRange::new(Ipv4Addr::from_bits(s), Ipv4Addr::from_bits(e)))
+            .collect()
+    }
+
+    fn v6(ranges: &[(u128, u128)]) -> IpSet<Ipv6Addr> {
+        ranges
+            .iter()
+            .map(|&(s, e)| IpRange::new(Ipv6Addr::from_bits(s), Ipv6Addr::from_bits(e)))
+            .collect()
+    }
+
+    fn bounds4(set: &IpSet<Ipv4Addr>) -> Vec<(u32, u32)> {
+        set.ranges()
+            .iter()
+            .map(|r| (r.start().to_bits(), r.end().to_bits()))
+            .collect()
+    }
+
+    fn bounds6(set: &IpSet<Ipv6Addr>) -> Vec<(u128, u128)> {
+        set.ranges()
+            .iter()
+            .map(|r| (r.start().to_bits(), r.end().to_bits()))
+            .collect()
+    }
+
+    // cargo test ipset::tests::test_v4_symmetric_difference_cases
+    #[test]
+    fn test_v4_symmetric_difference_cases() {
+        type Case = (
+            &'static [(u32, u32)],
+            &'static [(u32, u32)],
+            &'static [(u32, u32)],
+        );
+        let cases: &[Case] = &[
+            // Empty on either side.
+            (&[], &[], &[]),
+            (&[(10, 20)], &[], &[(10, 20)]),
+            (&[], &[(10, 20)], &[(10, 20)]),
+            // Disjoint, either order.
+            (&[(10, 20)], &[(30, 40)], &[(10, 20), (30, 40)]),
+            (&[(30, 40)], &[(10, 20)], &[(10, 20), (30, 40)]),
+            // Adjacent inputs merge into one output range.
+            (&[(10, 20)], &[(21, 30)], &[(10, 30)]),
+            (&[(21, 30)], &[(10, 20)], &[(10, 30)]),
+            // Identical: nothing left.
+            (&[(10, 20)], &[(10, 20)], &[]),
+            // Same start, different ends.
+            (&[(10, 20)], &[(10, 30)], &[(21, 30)]),
+            (&[(10, 30)], &[(10, 20)], &[(21, 30)]),
+            // Same end, different starts.
+            (&[(10, 30)], &[(20, 30)], &[(10, 19)]),
+            (&[(20, 30)], &[(10, 30)], &[(10, 19)]),
+            // Partial overlap.
+            (&[(10, 30)], &[(20, 40)], &[(10, 19), (31, 40)]),
+            (&[(20, 40)], &[(10, 30)], &[(10, 19), (31, 40)]),
+            // Nested: a hole in the middle.
+            (&[(10, 40)], &[(20, 30)], &[(10, 19), (31, 40)]),
+            (&[(20, 30)], &[(10, 40)], &[(10, 19), (31, 40)]),
+            // One range spanning several on the other side.
+            (
+                &[(0, 100)],
+                &[(10, 20), (30, 40), (90, 100)],
+                &[(0, 9), (21, 29), (41, 89)],
+            ),
+            // The trimmed tail of one side touches the next range on the
+            // other side: 21..29 from `a`, then 30..30 from `b`, merge.
+            (
+                &[(10, 29), (31, 40)],
+                &[(10, 20), (30, 50)],
+                &[(21, 30), (41, 50)],
+            ),
+            // A piece from `b` sits exactly in a gap of `a` and merges with
+            // both neighbours.
+            (&[(0, 9), (20, 29)], &[(10, 19)], &[(0, 29)]),
+            // Alternating, each touching the next.
+            (
+                &[(0, 9), (20, 29), (40, 49)],
+                &[(10, 19), (30, 39)],
+                &[(0, 49)],
+            ),
+        ];
+        for &(a, b, expected) in cases {
+            let got = v4(a).symmetric_difference(&v4(b));
+            assert_eq!(bounds4(&got), expected, "a={a:?} b={b:?}");
+            assert_eq!(
+                got,
+                v4(a).difference(&v4(b)).union(&v4(b).difference(&v4(a)))
+            );
+        }
+    }
+
+    // cargo test ipset::tests::test_v6_symmetric_difference_cases
+    #[test]
+    fn test_v6_symmetric_difference_cases() {
+        type Case = (
+            &'static [(u128, u128)],
+            &'static [(u128, u128)],
+            &'static [(u128, u128)],
+        );
+        let cases: &[Case] = &[
+            (&[(10, 20)], &[(21, 30)], &[(10, 30)]),
+            (&[(10, 30)], &[(20, 40)], &[(10, 19), (31, 40)]),
+            (&[(10, 40)], &[(20, 30)], &[(10, 19), (31, 40)]),
+            (
+                &[(10, 29), (31, 40)],
+                &[(10, 20), (30, 50)],
+                &[(21, 30), (41, 50)],
+            ),
+            (&[(0, 9), (20, 29)], &[(10, 19)], &[(0, 29)]),
+        ];
+        for &(a, b, expected) in cases {
+            let got = v6(a).symmetric_difference(&v6(b));
+            assert_eq!(bounds6(&got), expected, "a={a:?} b={b:?}");
+        }
+    }
+
+    // cargo test ipset::tests::test_v4_symmetric_difference_address_space_edges
+    #[test]
+    fn test_v4_symmetric_difference_address_space_edges() {
+        let max = u32::MAX;
+        // Touching 0 and the maximum address on both sides.
+        let full = v4(&[(0, max)]);
+        assert!(full.symmetric_difference(&full).is_empty());
+        assert_eq!(bounds4(&full.symmetric_difference(&v4(&[]))), [(0, max)]);
+        assert_eq!(
+            bounds4(&full.symmetric_difference(&v4(&[(0, 0)]))),
+            [(1, max)]
+        );
+        assert_eq!(
+            bounds4(&full.symmetric_difference(&v4(&[(max, max)]))),
+            [(0, max - 1)]
+        );
+        assert_eq!(
+            bounds4(&v4(&[(0, 0)]).symmetric_difference(&v4(&[(max, max)]))),
+            [(0, 0), (max, max)]
+        );
+        // Two halves that meet merge into the full space.
+        assert_eq!(
+            bounds4(&v4(&[(0, 9)]).symmetric_difference(&v4(&[(10, max)]))),
+            [(0, max)]
+        );
+        // Symmetric difference with the full space is the complement.
+        let a = v4(&[(0, 5), (100, 200), (max - 3, max)]);
+        assert_eq!(a.symmetric_difference(&full), a.complement());
+        assert_eq!(full.symmetric_difference(&a), a.complement());
+    }
+
+    // cargo test ipset::tests::test_v6_symmetric_difference_address_space_edges
+    #[test]
+    fn test_v6_symmetric_difference_address_space_edges() {
+        let max = u128::MAX;
+        let full = v6(&[(0, max)]);
+        assert!(full.symmetric_difference(&full).is_empty());
+        assert_eq!(
+            bounds6(&full.symmetric_difference(&v6(&[(0, 0)]))),
+            [(1, max)]
+        );
+        assert_eq!(
+            bounds6(&full.symmetric_difference(&v6(&[(max, max)]))),
+            [(0, max - 1)]
+        );
+        assert_eq!(
+            bounds6(&v6(&[(0, 9)]).symmetric_difference(&v6(&[(10, max)]))),
+            [(0, max)]
+        );
+        assert_eq!(
+            bounds6(&v6(&[(0, max - 1)]).symmetric_difference(&v6(&[(5, max)]))),
+            [(0, 4), (max, max)]
+        );
+        let a = v6(&[(0, 5), (100, 200), (max - 3, max)]);
+        assert_eq!(a.symmetric_difference(&full), a.complement());
+    }
+
+    // --- Operators ---
+
+    // cargo test ipset::tests::test_v4_operators_match_methods
+    #[test]
+    fn test_v4_operators_match_methods() {
+        let a = v4(&[(0, 10), (20, 30), (u32::MAX - 5, u32::MAX)]);
+        let b = v4(&[(5, 25), (40, 50)]);
+        assert_eq!(&a | &b, a.union(&b));
+        assert_eq!(&a & &b, a.intersection(&b));
+        assert_eq!(&a - &b, a.difference(&b));
+        assert_eq!(&b - &a, b.difference(&a));
+        assert_eq!(&a ^ &b, a.symmetric_difference(&b));
+        assert_eq!(!&a, a.complement());
+    }
+
+    // cargo test ipset::tests::test_v6_operators_match_methods
+    #[test]
+    fn test_v6_operators_match_methods() {
+        let a = v6(&[(0, 10), (20, 30), (u128::MAX - 5, u128::MAX)]);
+        let b = v6(&[(5, 25), (40, 50)]);
+        assert_eq!(&a | &b, a.union(&b));
+        assert_eq!(&a & &b, a.intersection(&b));
+        assert_eq!(&a - &b, a.difference(&b));
+        assert_eq!(&b - &a, b.difference(&a));
+        assert_eq!(&a ^ &b, a.symmetric_difference(&b));
+        assert_eq!(!&a, a.complement());
+    }
+
+    // --- Display, Hash, Default ---
+
+    // cargo test ipset::tests::test_v4_display
+    #[test]
+    fn test_v4_display() {
+        assert_eq!(IpSet::<Ipv4Addr>::default().to_string(), "{}");
+        assert_eq!(v4(&[(0, 0)]).to_string(), "{0.0.0.0..0.0.0.0}");
+        let set = v4(&[(0x0A00_0000, 0x0A00_00FF), (0xC0A8_0000, 0xC0A8_FFFF)]);
+        assert_eq!(
+            set.to_string(),
+            "{10.0.0.0..10.0.0.255, 192.168.0.0..192.168.255.255}"
+        );
+        let three = v4(&[(1, 1), (3, 3), (5, 5)]);
+        assert_eq!(
+            three.to_string(),
+            "{0.0.0.1..0.0.0.1, 0.0.0.3..0.0.0.3, 0.0.0.5..0.0.0.5}"
+        );
+    }
+
+    // cargo test ipset::tests::test_v6_display
+    #[test]
+    fn test_v6_display() {
+        assert_eq!(IpSet::<Ipv6Addr>::default().to_string(), "{}");
+        let set = v6(&[(1, 0xff), (0x2001_0db8 << 96, (0x2001_0db8 << 96) + 1)]);
+        assert_eq!(set.to_string(), "{::1..::ff, 2001:db8::..2001:db8::1}");
+    }
+
+    // cargo test ipset::tests::test_hash_agrees_with_eq
+    #[test]
+    fn test_hash_agrees_with_eq() {
+        use std::collections::HashSet;
+        // Built in different ways, the same addresses give one key.
+        let a = v4(&[(0, 9), (10, 20)]);
+        let b = v4(&[(10, 20), (0, 9)]);
+        let c = v4(&[(0, 20), (30, 40)]);
+        let sets: HashSet<IpSet<Ipv4Addr>> = [a.clone(), b, c.clone()].into_iter().collect();
+        assert_eq!(sets.len(), 2);
+        assert!(sets.contains(&a) && sets.contains(&c));
+
+        let x = v6(&[(0, 9), (10, 20)]);
+        let y = v6(&[(0, 20)]);
+        let sets: HashSet<IpSet<Ipv6Addr>> = [x, y].into_iter().collect();
+        assert_eq!(sets.len(), 1);
+    }
+
+    // cargo test ipset::tests::test_ipset_default_is_empty
+    #[test]
+    fn test_ipset_default_is_empty() {
+        assert!(IpSet::<Ipv4Addr>::default().is_empty());
+        assert!(IpSet::<Ipv6Addr>::default().is_empty());
+        assert_eq!(IpSet::<Ipv4Addr>::default(), IpSetBuilder::new().build());
+    }
+
+    // --- FromIterator / Extend ---
+
+    // cargo test ipset::tests::test_v4_collect_into_ipset
+    #[test]
+    fn test_v4_collect_into_ipset() {
+        let ranges = [
+            IpRange::new(Ipv4Addr::new(10, 0, 1, 0), Ipv4Addr::new(10, 0, 1, 255)),
+            IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 255)),
+            // Invalid: ignored, as by the builder.
+            IpRange::new(Ipv4Addr::new(9, 0, 0, 1), Ipv4Addr::new(9, 0, 0, 0)),
+        ];
+        let set: IpSet<Ipv4Addr> = ranges.into_iter().collect();
+        assert_eq!(set, ranges.into_iter().collect::<IpSetBuilder<_>>().build());
+        assert_eq!(set.to_string(), "{10.0.0.0..10.0.1.255}");
+
+        let prefixes = [
+            IpPrefix::new(Ipv4Addr::new(192, 168, 0, 0), 16).unwrap(),
+            IpPrefix::new(Ipv4Addr::new(10, 1, 2, 3), 8).unwrap(),
+        ];
+        let set: IpSet<Ipv4Addr> = prefixes.into_iter().collect();
+        assert_eq!(
+            set.to_string(),
+            "{10.0.0.0..10.255.255.255, 192.168.0.0..192.168.255.255}"
+        );
+    }
+
+    // cargo test ipset::tests::test_v6_collect_into_ipset
+    #[test]
+    fn test_v6_collect_into_ipset() {
+        let prefixes = [
+            IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 0), 64).unwrap(),
+            IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 64).unwrap(),
+        ];
+        let set: IpSet<Ipv6Addr> = prefixes.into_iter().collect();
+        assert_eq!(set.len(), 1);
+        assert_eq!(
+            set.prefixes(),
+            [IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 63).unwrap()]
+        );
+        let ranges: Vec<IpRange<Ipv6Addr>> = set.ranges().to_vec();
+        assert_eq!(ranges.into_iter().collect::<IpSet<_>>(), set);
+    }
+
+    // cargo test ipset::tests::test_v4_builder_extend
+    #[test]
+    fn test_v4_builder_extend() {
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.add_ip(Ipv4Addr::new(10, 0, 0, 100));
+        builder.remove_ip(Ipv4Addr::new(10, 0, 0, 5));
+        builder.extend([
+            IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 9)),
+            IpRange::new(Ipv4Addr::new(10, 0, 0, 9), Ipv4Addr::new(10, 0, 0, 0)),
+        ]);
+        builder.extend([IpPrefix::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap()]);
+        assert_eq!(
+            builder.build().to_string(),
+            "{10.0.0.0..10.0.0.4, 10.0.0.6..10.0.0.9, 10.0.0.100..10.0.0.100, 10.0.1.0..10.0.1.255}"
+        );
+    }
+
+    // cargo test ipset::tests::test_v6_builder_extend
+    #[test]
+    fn test_v6_builder_extend() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        builder.extend([IpRange::new(Ipv6Addr::from_bits(1), Ipv6Addr::from_bits(5))]);
+        builder.extend([IpPrefix::new(Ipv6Addr::from_bits(8), 126).unwrap()]);
+        assert_eq!(bounds6(&builder.build()), [(1, 5), (8, 11)]);
+    }
+
+    // --- from_sorted_ranges ---
+
+    // cargo test ipset::tests::test_v4_from_sorted_ranges_accepts_normalized
+    #[test]
+    fn test_v4_from_sorted_ranges_accepts_normalized() {
+        let max = u32::MAX;
+        for ranges in [
+            &[][..],
+            &[(0, max)],
+            &[(0, 0), (2, 2)],
+            &[(0, 0), (max, max)],
+            &[(5, 9), (11, 20), (max - 1, max)],
+        ] {
+            let set = v4(ranges);
+            assert_eq!(IpSet::from_sorted_ranges(set.ranges().to_vec()), Ok(set));
+        }
+    }
+
+    // cargo test ipset::tests::test_v6_from_sorted_ranges_accepts_normalized
+    #[test]
+    fn test_v6_from_sorted_ranges_accepts_normalized() {
+        let max = u128::MAX;
+        for ranges in [
+            &[][..],
+            &[(0, max)],
+            &[(0, 0), (2, 2)],
+            &[(0, 0), (max, max)],
+            &[(5, 9), (11, 20), (max - 1, max)],
+        ] {
+            let set = v6(ranges);
+            assert_eq!(IpSet::from_sorted_ranges(set.ranges().to_vec()), Ok(set));
+        }
+    }
+
+    // cargo test ipset::tests::test_v4_from_sorted_ranges_rejects
+    #[test]
+    fn test_v4_from_sorted_ranges_rejects() {
+        let r = |s: u32, e: u32| IpRange::new(Ipv4Addr::from_bits(s), Ipv4Addr::from_bits(e));
+        let check = |ranges: Vec<IpRange<Ipv4Addr>>, err: NotNormalized| {
+            assert_eq!(IpSet::from_sorted_ranges(ranges), Err(err));
+        };
+        check(vec![r(9, 0)], NotNormalized::InvalidRange { index: 0 });
+        check(
+            vec![r(0, 0), r(9, 0)],
+            NotNormalized::InvalidRange { index: 1 },
+        );
+        // An invalid range is reported even when it is out of order too.
+        check(
+            vec![r(10, 20), r(5, 1)],
+            NotNormalized::InvalidRange { index: 1 },
+        );
+        check(
+            vec![r(20, 29), r(0, 9)],
+            NotNormalized::Unsorted { index: 1 },
+        );
+        // Starts before the previous start but inside it is still unsorted.
+        check(
+            vec![r(5, 9), r(4, 20)],
+            NotNormalized::Unsorted { index: 1 },
+        );
+        // Same start is overlap, not disorder.
+        check(
+            vec![r(0, 9), r(0, 20)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+        check(
+            vec![r(0, 9), r(5, 19)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+        // Starts on the previous end.
+        check(
+            vec![r(0, 9), r(9, 19)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+        check(
+            vec![r(0, 9), r(10, 19)],
+            NotNormalized::Adjacent { index: 1 },
+        );
+        check(
+            vec![r(0, 0), r(2, 3), r(4, 4)],
+            NotNormalized::Adjacent { index: 2 },
+        );
+        // Duplicates.
+        check(
+            vec![r(0, 9), r(0, 9)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+        // At the top of the address space.
+        check(
+            vec![r(0, u32::MAX - 1), r(u32::MAX, u32::MAX)],
+            NotNormalized::Adjacent { index: 1 },
+        );
+    }
+
+    // cargo test ipset::tests::test_v6_from_sorted_ranges_rejects
+    #[test]
+    fn test_v6_from_sorted_ranges_rejects() {
+        let r = |s: u128, e: u128| IpRange::new(Ipv6Addr::from_bits(s), Ipv6Addr::from_bits(e));
+        let check = |ranges: Vec<IpRange<Ipv6Addr>>, err: NotNormalized| {
+            assert_eq!(IpSet::from_sorted_ranges(ranges), Err(err));
+        };
+        check(vec![r(9, 0)], NotNormalized::InvalidRange { index: 0 });
+        check(
+            vec![r(20, 29), r(0, 9)],
+            NotNormalized::Unsorted { index: 1 },
+        );
+        check(
+            vec![r(0, 9), r(0, 20)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+        check(
+            vec![r(0, 9), r(10, 19)],
+            NotNormalized::Adjacent { index: 1 },
+        );
+        let max = u128::MAX;
+        check(
+            vec![r(0, max - 1), r(max, max)],
+            NotNormalized::Adjacent { index: 1 },
+        );
+        check(
+            vec![r(0, max), r(max, max)],
+            NotNormalized::Overlapping { index: 1 },
+        );
+    }
+
+    // cargo test ipset::tests::test_not_normalized_index_and_display
+    #[test]
+    fn test_not_normalized_index_and_display() {
+        let cases = [
+            (
+                NotNormalized::InvalidRange { index: 3 },
+                "range 3 has start > end",
+            ),
+            (
+                NotNormalized::Unsorted { index: 4 },
+                "range 4 starts before the range before it",
+            ),
+            (
+                NotNormalized::Overlapping { index: 5 },
+                "range 5 overlaps the range before it",
+            ),
+            (
+                NotNormalized::Adjacent { index: 6 },
+                "range 6 is adjacent to the range before it",
+            ),
+        ];
+        for (i, (err, text)) in cases.into_iter().enumerate() {
+            assert_eq!(err.index(), i + 3);
+            assert_eq!(err.to_string(), text);
+        }
+        let boxed: Box<dyn std::error::Error> = Box::new(NotNormalized::Adjacent { index: 1 });
+        assert!(boxed.source().is_none());
     }
 }

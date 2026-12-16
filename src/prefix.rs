@@ -274,6 +274,45 @@ impl<A: IpAddress> std::str::FromStr for IpPrefix<A> {
     }
 }
 
+impl<A: IpAddress> Ord for IpPrefix<A> {
+    /// Orders prefixes by network address (host bits zeroed), then by prefix
+    /// length, then by the address as given.
+    ///
+    /// The first two keys give the usual routing-table order: a network
+    /// sorts before the longer prefixes inside it, and prefixes sharing a
+    /// network sort shortest first. The last key keeps `Ord` consistent with
+    /// [`Eq`], which compares the address as given: `10.0.0.1/24` and
+    /// `10.0.0.0/24` are different values, so they are never `Equal`, and
+    /// the one with host bits set sorts after. Call
+    /// [`masked`](IpPrefix::masked) first to treat them as the same prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let p = |s: &str| s.parse::<IpPrefix<Ipv4Addr>>().unwrap();
+    /// let mut prefixes = vec![p("10.1.0.0/16"), p("10.0.0.1/8"), p("10.0.0.0/8"), p("9.0.0.0/8")];
+    /// prefixes.sort();
+    /// assert_eq!(prefixes, [p("9.0.0.0/8"), p("10.0.0.0/8"), p("10.0.0.1/8"), p("10.1.0.0/16")]);
+    /// ```
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.masked()
+            .ip
+            .cmp(&other.masked().ip)
+            .then(self.mask.cmp(&other.mask))
+            .then(self.ip.cmp(&other.ip))
+    }
+}
+
+impl<A: IpAddress> PartialOrd for IpPrefix<A> {
+    /// See the [`Ord`] implementation for the order.
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,5 +893,59 @@ mod tests {
         assert!(!p("2001:db8::/65").covers(&p("2001:db8::8000:0:0:0/80")));
         assert!(p("::/0").covers(&p("2001:db8::1/128")));
         assert!(!p("2001:db8::1/128").covers(&p("2001:db8::2/128")));
+    }
+    // --- Ordering ---
+
+    // cargo test prefix::tests::test_v4_prefix_ord
+    #[test]
+    fn test_v4_prefix_ord() {
+        use std::cmp::Ordering;
+        let p = |s: &str| s.parse::<IpPrefix<Ipv4Addr>>().unwrap();
+        // Network address decides first, even against a shorter mask.
+        assert_eq!(p("9.0.0.0/32").cmp(&p("10.0.0.0/8")), Ordering::Less);
+        assert_eq!(p("10.1.0.0/16").cmp(&p("10.0.0.0/24")), Ordering::Greater);
+        // Host bits do not move a prefix to another network: 10.0.0.7/8 is
+        // network 10.0.0.0, so it sorts before 10.0.0.0/9.
+        assert_eq!(p("10.0.0.7/8").cmp(&p("10.0.0.0/9")), Ordering::Less);
+        assert_eq!(p("10.255.0.0/8").cmp(&p("10.1.0.0/16")), Ordering::Less);
+        // Same network: shorter mask first.
+        assert_eq!(p("10.0.0.0/8").cmp(&p("10.0.0.0/16")), Ordering::Less);
+        assert_eq!(p("10.0.0.0/16").cmp(&p("10.0.0.0/8")), Ordering::Greater);
+        // Same network and mask: the address as given breaks the tie, so
+        // distinct values are never Equal.
+        assert_eq!(p("10.0.0.1/24").cmp(&p("10.0.0.0/24")), Ordering::Greater);
+        assert_eq!(p("10.0.0.0/24").cmp(&p("10.0.0.1/24")), Ordering::Less);
+        assert_eq!(p("10.0.0.1/24").cmp(&p("10.0.0.1/24")), Ordering::Equal);
+        assert_eq!(
+            p("10.0.0.1/24").partial_cmp(&p("10.0.0.0/24")),
+            Some(Ordering::Greater)
+        );
+    }
+
+    // cargo test prefix::tests::test_v6_prefix_ord
+    #[test]
+    fn test_v6_prefix_ord() {
+        use std::cmp::Ordering;
+        let p = |s: &str| s.parse::<IpPrefix<Ipv6Addr>>().unwrap();
+        assert_eq!(p("2001:db8::/32").cmp(&p("2001:db9::/32")), Ordering::Less);
+        assert_eq!(
+            p("2001:db8::ff/32").cmp(&p("2001:db8::/48")),
+            Ordering::Less
+        );
+        assert_eq!(
+            p("2001:db8::/48").cmp(&p("2001:db8::/32")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            p("2001:db8::1/64").cmp(&p("2001:db8::/64")),
+            Ordering::Greater
+        );
+        let set: std::collections::BTreeSet<_> = [p("::1/128"), p("::/0"), p("::/0"), p("::5/0")]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            set.into_iter().collect::<Vec<_>>(),
+            [p("::/0"), p("::5/0"), p("::1/128")]
+        );
     }
 }

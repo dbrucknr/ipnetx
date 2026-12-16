@@ -56,7 +56,28 @@ impl std::error::Error for ParseRangeError {}
 /// assert!(range.contains(Ipv4Addr::new(10, 1, 2, 3)));
 /// assert!(!range.contains(Ipv4Addr::new(192, 168, 0, 1)));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// # Ordering
+///
+/// Ranges order by start address, then by end address, so sorting a
+/// `Vec<IpRange<_>>` puts it in the order [`IpSet::ranges`] uses, and ranges
+/// can be kept in a [`BTreeSet`](std::collections::BTreeSet). The order
+/// compares endpoints only; it says nothing about containment or overlap.
+/// Invalid ranges (`start > end`) are ordered by the same rule.
+///
+/// [`IpSet::ranges`]: crate::ipset::IpSet::ranges
+///
+/// ```
+/// use std::net::Ipv4Addr;
+/// use ipnetx::range::IpRange;
+///
+/// let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+/// let mut ranges = vec![r(5, 9), r(0, 9), r(0, 3)];
+/// ranges.sort();
+/// assert_eq!(ranges, [r(0, 3), r(0, 9), r(5, 9)]);
+/// ```
+// The derived order compares fields in declaration order: `start`, then `end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct IpRange<A: IpAddress> {
     start: A,
     end: A,
@@ -1187,5 +1208,35 @@ mod tests {
             .parse::<IpRange<Ipv6Addr>>()
             .unwrap_err();
         assert_eq!(err, ParseRangeError::InvalidStart);
+    }
+    // --- Ordering ---
+
+    // cargo test range::tests::test_v4_range_ord_by_start_then_end
+    #[test]
+    fn test_v4_range_ord_by_start_then_end() {
+        use std::cmp::Ordering;
+        let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+        assert_eq!(r(0, 9).cmp(&r(0, 9)), Ordering::Equal);
+        assert_eq!(r(0, 9).cmp(&r(1, 2)), Ordering::Less); // start decides
+        assert_eq!(r(1, 2).cmp(&r(0, 9)), Ordering::Greater);
+        assert_eq!(r(0, 3).cmp(&r(0, 9)), Ordering::Less); // then end
+        assert_eq!(r(0, 9).cmp(&r(0, 3)), Ordering::Greater);
+        assert_eq!(r(0, 9).partial_cmp(&r(0, 3)), Some(Ordering::Greater));
+        let mut v = vec![r(5, 9), r(9, 5), r(0, 9), r(0, 3)];
+        v.sort();
+        assert_eq!(v, [r(0, 3), r(0, 9), r(5, 9), r(9, 5)]);
+    }
+
+    // cargo test range::tests::test_v6_range_ord_by_start_then_end
+    #[test]
+    fn test_v6_range_ord_by_start_then_end() {
+        let r = |a: u128, b: u128| IpRange::new(Ipv6Addr::from_bits(a), Ipv6Addr::from_bits(b));
+        let set: std::collections::BTreeSet<_> = [r(5, 9), r(0, u128::MAX), r(0, 3), r(5, 9)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            set.into_iter().collect::<Vec<_>>(),
+            [r(0, 3), r(0, u128::MAX), r(5, 9)]
+        );
     }
 }
