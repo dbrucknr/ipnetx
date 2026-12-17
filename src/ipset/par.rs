@@ -116,6 +116,18 @@ fn par_build_with<A: IpAddress + Send + Sync>(
     IpSet::from_disjoint_parts(parts).expect("buckets are disjoint and in address order")
 }
 
+/// Returns `i * len / parts`, the start of part `i` when `len` items are cut
+/// into `parts` even parts, for `i < parts`.
+///
+/// The product is computed in `u128`: in `usize` it overflows on 32-bit
+/// targets long before either factor is large (1023 samples × 5M pending
+/// ranges is past `u32::MAX`). Since `i < parts`, the result is below `len`
+/// and fits back in `usize`.
+fn scaled_index(i: usize, len: usize, parts: usize) -> usize {
+    debug_assert!(i < parts);
+    (i as u128 * len as u128 / parts as u128) as usize
+}
+
 /// Picks bucket boundaries at quantiles of an evenly strided sample of the
 /// starts of `adds` and `removes`, aiming for `buckets` buckets. Repeated
 /// starts can make fewer, never more.
@@ -129,7 +141,7 @@ fn sample_partitioner<A: IpAddress>(
     let mut starts: Vec<A> = (0..samples)
         .map(|i| {
             // Evenly spaced positions over `adds` followed by `removes`.
-            let at = i * pending / samples;
+            let at = scaled_index(i, pending, samples);
             match adds.get(at) {
                 Some(range) => range.start(),
                 None => removes[at - adds.len()].start(),
@@ -140,7 +152,7 @@ fn sample_partitioner<A: IpAddress>(
         return Partitioner::new([]);
     }
     starts.sort_unstable();
-    Partitioner::new((1..buckets).map(|b| starts[b * samples / buckets]))
+    Partitioner::new((1..buckets).map(|b| starts[scaled_index(b, samples, buckets)]))
 }
 
 /// Cuts `ranges` at the partitioner's boundaries, in parallel chunks.
@@ -386,6 +398,24 @@ mod tests {
         assert_eq!(bucket_target(2, 10, 10), Some(2 * BUCKETS_PER_THREAD));
         assert_eq!(bucket_target(32, 11, 10), Some(32 * BUCKETS_PER_THREAD));
         assert_eq!(bucket_target(3, 0, 0), Some(3 * BUCKETS_PER_THREAD));
+    }
+
+    // cargo test ipset::par::tests::test_scaled_index_does_not_overflow
+    #[test]
+    fn test_scaled_index_does_not_overflow() {
+        // The case from review: past u32::MAX as a product on 32-bit targets.
+        assert_eq!(scaled_index(1023, 5_000_000, 1024), 4_995_117);
+        // A product past u64::MAX, so a plain usize multiply would overflow
+        // on 64-bit hosts too (and panic in debug builds).
+        let big = 1usize << (usize::BITS - 24);
+        assert_eq!(
+            scaled_index(big - 1, usize::MAX, big),
+            usize::MAX - usize::MAX / big - 1
+        );
+        // Exact cases at the edges.
+        assert_eq!(scaled_index(0, 10, 3), 0);
+        assert_eq!(scaled_index(2, 10, 3), 6);
+        assert_eq!(scaled_index(7, 8, 8), 7);
     }
 
     // cargo test ipset::par::tests::test_v4_sampled_buckets_balance_skewed_input
