@@ -829,6 +829,45 @@ assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
 assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 100)));
 ```
 
+### Reading a set from text
+
+`ipnetx::ingest` reads a set straight from any `BufRead` (a file, stdin, a
+decompressed stream), one entry per line: a prefix (`10.0.0.0/8`), a range
+(`10.0.0.1..10.0.0.9`), or an address. Blank lines and `#` comments are
+skipped. Lines are parsed as they are read, never collected, and the builder
+merges as it grows, so memory follows the size of the set, not the input.
+
+Errors carry the line number and text, and tell I/O failures apart from bad
+lines. Inverted ranges and addresses of the other family are errors, not
+silently dropped. `ReadOptions` can accept `a-b` ranges and `;` comments,
+skip the other family, or skip and count invalid lines instead of stopping.
+
+```rust
+use std::io::Cursor;
+use std::net::Ipv4Addr;
+use ipnetx::ingest::{self, ReadOptions};
+
+let feed = "\
+192.0.2.0/24
+
+198.51.100.7            # one host
+203.0.113.10-203.0.113.20
+2001:db8::/32
+";
+let opts = ReadOptions::new().dash_ranges(true).skip_other_family(true);
+let (set, stats) = ingest::read_set::<Ipv4Addr, _>(Cursor::new(feed), &opts).unwrap();
+assert_eq!(set.count(), 256 + 1 + 11);
+assert_eq!((stats.entries, stats.skipped, stats.other_family), (3, 1, 1));
+
+// Strict by default: the first bad line stops the read.
+let err = ingest::read_set::<Ipv4Addr, _>(Cursor::new(feed), &ReadOptions::new()).unwrap_err();
+assert_eq!(err.to_string(), r#"line 4: dash range, and dash ranges are not enabled: "203.0.113.10-203.0.113.20""#);
+```
+
+To read a file, wrap it in a `BufReader`, or add to an existing builder with
+`IpSetBuilder::extend_from_reader`. `examples/ingest.rs` reads a file or
+stdin: `cargo run --example ingest -- blocklist.txt`.
+
 ---
 
 ## Performance

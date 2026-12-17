@@ -1007,3 +1007,142 @@ proptest! {
         prop_assert_eq!(eager.build(), lazy.build());
     }
 }
+
+// ── Streaming ingest ──────────────────────────────────────────────────────────
+
+/// One line of an ingest input, with random decoration bits: leading and
+/// trailing whitespace, a trailing comment, a CRLF ending, a dash range.
+#[derive(Debug, Clone)]
+enum IngestLine<A: IpAddress> {
+    Prefix(IpPrefix<A>),
+    Range(IpRange<A>),
+    Addr(A),
+    Comment,
+    Blank,
+}
+
+fn arb_ingest_lines<A: IpAddress + 'static>(
+    addr: impl Strategy<Value = A> + 'static,
+    range: impl Strategy<Value = IpRange<A>> + 'static,
+    prefix: impl Strategy<Value = IpPrefix<A>> + 'static,
+) -> impl Strategy<Value = Vec<(IngestLine<A>, u8)>> {
+    let line = prop_oneof![
+        3 => prefix.prop_map(IngestLine::Prefix),
+        3 => range.prop_map(IngestLine::Range),
+        2 => addr.prop_map(IngestLine::Addr),
+        1 => Just(IngestLine::Comment),
+        1 => Just(IngestLine::Blank),
+    ];
+    proptest::collection::vec((line, any::<u8>()), 0..=32)
+}
+
+/// Renders `lines` as text, and builds what reading it must give.
+fn render_ingest<A: IpAddress>(
+    lines: &[(IngestLine<A>, u8)],
+    final_newline: bool,
+) -> (String, IpSet<A>) {
+    let mut text = String::new();
+    let mut builder = IpSetBuilder::new();
+    for (index, (line, bits)) in lines.iter().enumerate() {
+        if bits & 1 != 0 {
+            text.push_str(" \t");
+        }
+        match line {
+            IngestLine::Prefix(p) => {
+                text.push_str(&p.to_string());
+                builder.add_prefix(*p);
+            }
+            IngestLine::Range(r) if bits & 16 != 0 => {
+                text.push_str(&format!("{} - {}", r.start(), r.end()));
+                builder.add_range(*r);
+            }
+            IngestLine::Range(r) => {
+                text.push_str(&r.to_string());
+                builder.add_range(*r);
+            }
+            IngestLine::Addr(a) => {
+                text.push_str(&a.to_string());
+                builder.add_ip(*a);
+            }
+            IngestLine::Comment => text.push_str("# a comment, 10.0.0.0/8"),
+            IngestLine::Blank => {}
+        }
+        if bits & 2 != 0 {
+            text.push(' ');
+        }
+        if bits & 4 != 0 {
+            text.push_str("# trailing 2001:db8::/32");
+        }
+        if index + 1 < lines.len() || final_newline {
+            text.push_str(if bits & 8 != 0 { "\r\n" } else { "\n" });
+        }
+    }
+    (text, builder.build())
+}
+
+fn ingest_text<A: IpAddress>(text: &str) -> IpSet<A> {
+    let opts = crate::ingest::ReadOptions::new().dash_ranges(true);
+    let (set, stats) = crate::ingest::read_set(std::io::Cursor::new(text), &opts).unwrap();
+    assert_eq!(stats.lines, text.lines().count());
+    set
+}
+
+/// Renders entries as text, one per line.
+fn render_set<T: std::fmt::Display>(entries: impl IntoIterator<Item = T>) -> String {
+    entries.into_iter().map(|e| format!("{e}\n")).collect()
+}
+
+proptest! {
+    /// Reading rendered lines, with comments, blank lines, whitespace and
+    /// both line endings mixed in, builds what adding them directly does.
+    #[test]
+    fn prop_v4_ingest_matches_builder(
+        lines in arb_ingest_lines(arb_ipv4(), arb_ipv4_range(), arb_ipv4_prefix()),
+        final_newline in any::<bool>(),
+    ) {
+        let (text, want) = render_ingest(&lines, final_newline);
+        prop_assert_eq!(ingest_text::<Ipv4Addr>(&text), want);
+    }
+
+    #[test]
+    fn prop_v6_ingest_matches_builder(
+        lines in arb_ingest_lines(arb_ipv6(), arb_ipv6_range_full(), arb_ipv6_prefix()),
+        final_newline in any::<bool>(),
+    ) {
+        let (text, want) = render_ingest(&lines, final_newline);
+        prop_assert_eq!(ingest_text::<Ipv6Addr>(&text), want);
+    }
+
+    /// A set printed as ranges, or as prefixes, reads back as itself.
+    #[test]
+    fn prop_v4_ingest_round_trips_ranges_and_prefixes(set in arb_ipv4_set()) {
+        prop_assert_eq!(&ingest_text::<Ipv4Addr>(&render_set(set.ranges())), &set);
+        prop_assert_eq!(&ingest_text::<Ipv4Addr>(&render_set(set.prefixes())), &set);
+    }
+
+    #[test]
+    fn prop_v6_ingest_round_trips_ranges_and_prefixes(set in arb_ipv6_set_full()) {
+        prop_assert_eq!(&ingest_text::<Ipv6Addr>(&render_set(set.ranges())), &set);
+        prop_assert_eq!(&ingest_text::<Ipv6Addr>(&render_set(set.prefixes())), &set);
+    }
+
+    /// Lines of the other family are skipped with `skip_other_family`, and
+    /// the rest read as if they were alone.
+    #[test]
+    fn prop_ingest_splits_mixed_families(
+        v4 in arb_ipv4_set(),
+        v6 in arb_ipv6_set_full(),
+        v4_first in any::<bool>(),
+    ) {
+        let (a, b) = (render_set(v4.ranges()), render_set(v6.prefixes()));
+        let text = if v4_first { a + &b } else { b + &a };
+        let opts = crate::ingest::ReadOptions::new().skip_other_family(true);
+        let cursor = || std::io::Cursor::new(text.as_str());
+        let (got4, stats4) = crate::ingest::read_set::<Ipv4Addr, _>(cursor(), &opts).unwrap();
+        let (got6, stats6) = crate::ingest::read_set::<Ipv6Addr, _>(cursor(), &opts).unwrap();
+        prop_assert_eq!(got4, v4);
+        prop_assert_eq!(got6, v6);
+        prop_assert_eq!(stats4.other_family, stats6.entries);
+        prop_assert_eq!(stats6.other_family, stats4.entries);
+    }
+}
