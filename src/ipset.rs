@@ -7,6 +7,8 @@ use crate::{
 
 mod combine;
 pub use combine::DisjointPartsError;
+#[cfg(feature = "rayon")]
+mod par;
 
 /// A builder for constructing a normalized [`IpSet`].
 ///

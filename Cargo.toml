@@ -10,6 +10,16 @@ readme = "README.md"
 keywords = ["ip", "network", "cidr", "ipv4", "ipv6"]
 categories = ["network-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+rayon = { version = "1", optional = true }
+
+[features]
+# Parallel ingest (`par_extend`, parallel `collect()`) and `IpSetBuilder::par_build`.
+rayon = ["dep:rayon"]
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1"
@@ -18,3 +28,9 @@ proptest = "1"
 name = "ipset"
 path = "benchmarks/ipset.rs"
 harness = false
+
+[[bench]]
+name = "par_build"
+path = "benchmarks/par_build.rs"
+harness = false
+required-features = ["rayon"]

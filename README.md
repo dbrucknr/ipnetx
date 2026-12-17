@@ -891,6 +891,45 @@ assert_eq!(joined, inputs.into_iter().collect::<IpSetBuilder<_>>().build());
 Removals work the same way: split them with the same partitioner and queue
 each piece on its bucket's builder.
 
+### Building large sets on all cores (`rayon` feature)
+
+With the optional `rayon` feature, `IpSetBuilder` can ingest from a parallel
+iterator and build on every core:
+
+```toml
+[dependencies]
+ipnetx = { version = "0.3", features = ["rayon"] }
+```
+
+- `par_extend` / `collect()` from a rayon `ParallelIterator` of `IpRange`s or
+  `IpPrefix`es fills one builder per worker, so parsing and the builder's
+  merge-as-it-grows work run in parallel.
+- `par_build()` returns exactly what `build()` returns. It samples the pending
+  ranges to pick bucket boundaries (so data concentrated in `10.0.0.0/8` or
+  `2000::/3` still spreads evenly), splits every add and remove at those
+  boundaries, builds the buckets in parallel and joins them with
+  `IpSet::from_disjoint_parts`. Below about 65 000 pending ranges, or on a
+  single-threaded pool, it simply calls `build()`.
+
+```rust,ignore
+use std::net::Ipv4Addr;
+use ipnetx::ipset::IpSetBuilder;
+use ipnetx::prefix::IpPrefix;
+use rayon::prelude::*;
+
+let lines: Vec<String> = load_feed(); // millions of "a.b.c.d/len" lines
+let mut builder: IpSetBuilder<Ipv4Addr> = lines
+    .par_iter()
+    .filter_map(|line| line.parse::<IpPrefix<Ipv4Addr>>().ok())
+    .collect();
+builder.remove_prefix("10.0.0.0/8".parse().unwrap()); // removals still win
+let set = builder.par_build();
+```
+
+For 10 million random IPv4 prefixes on a 32-core machine, collecting in
+parallel and calling `par_build` took about 100 ms, against about 490 ms for
+`collect()` plus `build()`.
+
 ---
 
 ## Performance

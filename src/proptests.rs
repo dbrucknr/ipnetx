@@ -1192,3 +1192,168 @@ proptest! {
         prop_assert!(partitioner.bucket_range(bucket).unwrap().contains(ip));
     }
 }
+
+// ── Parallel build (rayon feature) ────────────────────────────────────────────
+
+/// IPv4 ranges inside one /8 (`10.0.0.0/8`): heavily skewed input.
+#[cfg(feature = "rayon")]
+fn arb_ipv4_range_in_slash8() -> impl Strategy<Value = IpRange<Ipv4Addr>> {
+    (0u32..1 << 24, 0u32..1 << 24).prop_map(|(a, b)| {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        IpRange::new(
+            Ipv4Addr::from_bits(0x0a00_0000 | lo),
+            Ipv4Addr::from_bits(0x0a00_0000 | hi),
+        )
+    })
+}
+
+/// IPv6 ranges inside one /32 (`2001:db8::/32`): heavily skewed input.
+#[cfg(feature = "rayon")]
+fn arb_ipv6_range_in_slash32() -> impl Strategy<Value = IpRange<Ipv6Addr>> {
+    let base = 0x2001_0db8_u128 << 96;
+    (0u128..1 << 96, 0u128..1 << 96).prop_map(move |(a, b)| {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        IpRange::new(
+            Ipv6Addr::from_bits(base | lo),
+            Ipv6Addr::from_bits(base | hi),
+        )
+    })
+}
+
+/// Applies `ops` to two builders and checks that `par_build`, forced onto the
+/// parallel path in a pool of `threads` threads, matches `build`.
+#[cfg(feature = "rayon")]
+fn check_par_build<A: IpAddress + Send + Sync>(
+    ops: &[(bool, IpRange<A>)],
+    threads: usize,
+) -> Result<(), TestCaseError> {
+    let mut serial = IpSetBuilder::new();
+    let mut parallel = IpSetBuilder::new();
+    for &(add, range) in ops {
+        if add {
+            serial.add_range(range);
+            parallel.add_range(range);
+        } else {
+            serial.remove_range(range);
+            parallel.remove_range(range);
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    let got = pool.install(|| parallel.par_build_from(0));
+    prop_assert_eq!(got, serial.build());
+    Ok(())
+}
+
+#[cfg(feature = "rayon")]
+proptest! {
+    #[test]
+    fn prop_v4_par_build_equals_build(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv4_range()), 0..=64),
+        threads in 1usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    #[test]
+    fn prop_v6_par_build_equals_build(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv6_range_full()), 0..=64),
+        threads in 1usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    #[test]
+    fn prop_v4_par_build_equals_build_skewed(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv4_range_in_slash8()), 0..=64),
+        threads in 2usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    #[test]
+    fn prop_v6_par_build_equals_build_skewed(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv6_range_in_slash32()), 0..=64),
+        threads in 2usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    #[test]
+    fn prop_v4_par_build_equals_build_tiny(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv4_range()), 0..=3),
+        threads in 2usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    #[test]
+    fn prop_v6_par_build_equals_build_tiny(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv6_range_full()), 0..=3),
+        threads in 2usize..=5,
+    ) {
+        check_par_build(&ops, threads)?;
+    }
+
+    /// Small host ranges with many duplicates and neighbours, so merging
+    /// across bucket seams is exercised.
+    #[test]
+    fn prop_v4_par_build_equals_build_dense(
+        ops in proptest::collection::vec((any::<bool>(), 0u32..512, 0u32..4), 0..=128),
+        threads in 2usize..=5,
+    ) {
+        let ops: Vec<_> = ops
+            .into_iter()
+            .map(|(add, start, len)| {
+                (add, IpRange::new(Ipv4Addr::from_bits(start), Ipv4Addr::from_bits(start + len)))
+            })
+            .collect();
+        check_par_build(&ops, threads)?;
+    }
+}
+
+#[cfg(feature = "rayon")]
+proptest! {
+    /// `par_extend` adds exactly what a serial loop of `add_range` does,
+    /// after any earlier adds and removes, and whatever comes after it.
+    #[test]
+    fn prop_v4_par_extend_equals_add_range(
+        before in proptest::collection::vec((any::<bool>(), arb_ipv4_range()), 0..=16),
+        extend in proptest::collection::vec(arb_ipv4_range(), 0..=64),
+        after in proptest::collection::vec(arb_ipv4_range(), 0..=4),
+    ) {
+        use rayon::iter::ParallelExtend;
+        let mut serial = IpSetBuilder::<Ipv4Addr>::with_merge_floor(4);
+        let mut parallel = IpSetBuilder::<Ipv4Addr>::with_merge_floor(4);
+        for &(add, range) in &before {
+            if add {
+                serial.add_range(range);
+                parallel.add_range(range);
+            } else {
+                serial.remove_range(range);
+                parallel.remove_range(range);
+            }
+        }
+        for &range in &extend {
+            serial.add_range(range);
+        }
+        parallel.par_extend(extend);
+        for range in after {
+            serial.add_range(range);
+            parallel.add_range(range);
+        }
+        prop_assert_eq!(parallel.par_build_from(0), serial.build());
+    }
+
+    #[test]
+    fn prop_v6_from_par_iter_equals_collect(
+        prefixes in proptest::collection::vec(arb_ipv6_prefix(), 0..=64),
+    ) {
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        let serial: IpSetBuilder<Ipv6Addr> = prefixes.iter().copied().collect();
+        let parallel: IpSetBuilder<Ipv6Addr> = prefixes.into_par_iter().collect();
+        prop_assert_eq!(parallel.par_build_from(0), serial.build());
+    }
+}
