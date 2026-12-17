@@ -926,9 +926,11 @@ builder.remove_prefix("10.0.0.0/8".parse().unwrap()); // removals still win
 let set = builder.par_build();
 ```
 
-For 10 million random IPv4 prefixes on a 32-core machine, collecting in
-parallel and calling `par_build` took about 100 ms, against about 490 ms for
-`collect()` plus `build()`.
+For 10 million random IPv4 prefixes on a 32-core machine, a parallel
+`collect()` plus `par_build()` was about 4–5× faster than `collect()` plus
+`build()` (about 100 ms against 490 ms on a quiet run). Below about a million
+ranges, or with only a couple of threads, the gain is smaller; see
+`benchmarks/par_build.rs` to measure on your own hardware.
 
 ---
 
