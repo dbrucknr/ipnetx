@@ -104,7 +104,7 @@
 use std::io::BufRead;
 use std::iter::FusedIterator;
 use std::marker::PhantomData;
-use std::net::{AddrParseError, IpAddr};
+use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::{
     interfaces::IpAddress,
@@ -1053,13 +1053,16 @@ fn parse_entry<A: IpAddress>(
     entry: &str,
     opts: &ReadOptions,
 ) -> Result<EntryValue<A>, InvalidKind> {
-    if let Some((addr, _)) = entry.split_once('/') {
+    if entry.contains('/') {
         return entry
             .parse::<IpPrefix<A>>()
             .map(EntryValue::Prefix)
             .map_err(|err| {
-                if err == ParsePrefixError::InvalidAddress && is_other_family::<A>(addr) {
-                    InvalidKind::OtherFamily
+                // Only an address that isn't of this family can be of the
+                // other one; `other_family_prefix` reports a bad address
+                // unchanged if it isn't of that family either.
+                if err == ParsePrefixError::InvalidAddress {
+                    other_family_prefix::<A>(entry)
                 } else {
                     InvalidKind::Prefix(err)
                 }
@@ -1083,11 +1086,13 @@ fn parse_entry<A: IpAddress>(
         Ok(range) if range.is_valid() => Ok(EntryValue::Range(range)),
         Ok(_) => Err(InvalidKind::InvertedRange),
         // A range is of the other family only if both ends are, so that a
-        // mixed range is never skipped as the other family.
-        Err(_) if is_other_family::<A>(start) && is_other_family::<A>(end) => {
-            Err(InvalidKind::OtherFamily)
-        }
-        Err(err) => Err(InvalidKind::Range(err)),
+        // mixed range is never skipped as the other family; and only if it
+        // is in order, so that an inverted one is never skipped either.
+        Err(err) => Err(match other_family_order::<A>(start, end) {
+            Some(true) => InvalidKind::OtherFamily,
+            Some(false) => InvalidKind::InvertedRange,
+            None => InvalidKind::Range(err),
+        }),
     }
 }
 
@@ -1110,9 +1115,30 @@ fn parse_dash_range<A: IpAddress>(start: &str, end: &str) -> Result<IpRange<A>, 
     Ok(IpRange::new(start, end))
 }
 
-/// Whether `addr` is an address of the other family than `A`.
-fn is_other_family<A: IpAddress>(addr: &str) -> bool {
-    A::parse_addr(addr).is_none() && addr.parse::<IpAddr>().is_ok()
+/// The kind for a prefix whose address belongs to the other family than
+/// `A`: [`InvalidKind::OtherFamily`] only if the whole prefix is valid in that
+/// family, or else the error it has there (e.g. a length past its width), so
+/// a malformed prefix is never skipped as the other family.
+fn other_family_prefix<A: IpAddress>(entry: &str) -> InvalidKind {
+    let parsed = if A::BITS == 32 {
+        entry.parse::<IpPrefix<Ipv6Addr>>().map(drop)
+    } else {
+        entry.parse::<IpPrefix<Ipv4Addr>>().map(drop)
+    };
+    parsed.map_or_else(InvalidKind::Prefix, |()| InvalidKind::OtherFamily)
+}
+
+/// If both `start` and `end` are addresses of the other family than `A`,
+/// whether they are in order (`start <= end`); `None` otherwise.
+fn other_family_order<A: IpAddress>(start: &str, end: &str) -> Option<bool> {
+    fn order<B: IpAddress>(start: &str, end: &str) -> Option<bool> {
+        Some(B::parse_addr(start)? <= B::parse_addr(end)?)
+    }
+    if A::BITS == 32 {
+        order::<Ipv6Addr>(start, end)
+    } else {
+        order::<Ipv4Addr>(start, end)
+    }
 }
 
 /// `text` cut to [`MAX_TEXT_LEN`] bytes at a character boundary, with `…`
@@ -1627,6 +1653,119 @@ mod tests {
             err.kind(),
             &InvalidKind::Range(ParseRangeError::InvalidStart)
         );
+    }
+
+    // A malformed entry of the other family is invalid, never skipped:
+    // `skip_other_family` only skips entries that are valid in their family.
+    // cargo test ingest::tests::test_v4_malformed_other_family_is_invalid
+    #[test]
+    fn test_v4_malformed_other_family_is_invalid() {
+        let opts = ReadOptions::new().skip_other_family(true).dash_ranges(true);
+        let cases = [
+            ("::/129", InvalidKind::Prefix(ParsePrefixError::InvalidMask)),
+            (
+                "::/garbage",
+                InvalidKind::Prefix(ParsePrefixError::InvalidMask),
+            ),
+            (
+                "::/64/extra",
+                InvalidKind::Prefix(ParsePrefixError::InvalidMask),
+            ),
+            ("::2..::1", InvalidKind::InvertedRange),
+            ("::2-::1", InvalidKind::InvertedRange),
+        ];
+        for (text, kind) in cases {
+            let err = invalid::<Ipv4Addr>(text, &opts);
+            assert_eq!(err.kind(), &kind, "{text}");
+            assert_eq!(err.line(), 1, "{text}");
+        }
+        // Valid entries of the other family are still skipped.
+        let (got, stats) = read::<Ipv4Addr>(
+            "::/128
+::1..::2
+::1-::2
+10.0.0.1
+",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(got, set(&["10.0.0.1/32"]));
+        assert_eq!((stats.other_family, stats.invalid), (3, 0));
+    }
+
+    // A bad length on a prefix of the right family is reported as such,
+    // not routed through the other-family check.
+    // cargo test ingest::tests::test_same_family_bad_length_is_invalid_mask
+    #[test]
+    fn test_same_family_bad_length_is_invalid_mask() {
+        let opts = ReadOptions::new().skip_other_family(true);
+        let mask = InvalidKind::Prefix(ParsePrefixError::InvalidMask);
+        assert_eq!(invalid::<Ipv4Addr>("10.0.0.0/33", &opts).kind(), &mask);
+        assert_eq!(invalid::<Ipv6Addr>("::/129", &opts).kind(), &mask);
+        let address = InvalidKind::Prefix(ParsePrefixError::InvalidAddress);
+        assert_eq!(invalid::<Ipv4Addr>("nope/8", &opts).kind(), &address);
+    }
+
+    // cargo test ingest::tests::test_v6_malformed_other_family_is_invalid
+    #[test]
+    fn test_v6_malformed_other_family_is_invalid() {
+        let opts = ReadOptions::new().skip_other_family(true).dash_ranges(true);
+        let cases = [
+            (
+                "10.0.0.0/33",
+                InvalidKind::Prefix(ParsePrefixError::InvalidMask),
+            ),
+            (
+                "10.0.0.0/x",
+                InvalidKind::Prefix(ParsePrefixError::InvalidMask),
+            ),
+            (
+                "10.0.0.0/8/extra",
+                InvalidKind::Prefix(ParsePrefixError::InvalidMask),
+            ),
+            ("10.0.0.2..10.0.0.1", InvalidKind::InvertedRange),
+            ("10.0.0.2-10.0.0.1", InvalidKind::InvertedRange),
+        ];
+        for (text, kind) in cases {
+            let err = invalid::<Ipv6Addr>(text, &opts);
+            assert_eq!(err.kind(), &kind, "{text}");
+        }
+        let (got, stats) = read::<Ipv6Addr>(
+            "10.0.0.0/32
+10.0.0.1..10.0.0.2
+10.0.0.1-10.0.0.2
+::1
+",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(got, set(&["::1/128"]));
+        assert_eq!((stats.other_family, stats.invalid), (3, 0));
+    }
+
+    // With skip_invalid, malformed other-family lines count as invalid.
+    // cargo test ingest::tests::test_skip_invalid_counts_malformed_other_family_as_invalid
+    #[test]
+    fn test_skip_invalid_counts_malformed_other_family_as_invalid() {
+        let opts = ReadOptions::new()
+            .skip_other_family(true)
+            .skip_invalid(true);
+        let (_, stats) = read::<Ipv4Addr>(
+            "::/129
+::/64
+",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!((stats.invalid, stats.other_family), (1, 1));
+        let (_, stats) = read::<Ipv6Addr>(
+            "10.0.0.2..10.0.0.1
+10.0.0.0/8
+",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!((stats.invalid, stats.other_family), (1, 1));
     }
 
     // cargo test ingest::tests::test_v4_skip_invalid_counts_other_family_as_invalid
