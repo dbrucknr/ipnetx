@@ -6,6 +6,10 @@
 //! the size of the input: the builder merges as it grows. [`read_set`] does
 //! the same into a fresh builder and returns the built set.
 //!
+//! Both are built on [`entries`], an iterator over the entries and invalid
+//! lines of a reader as they are read, for consumers that must see each
+//! error as it happens.
+//!
 //! # Format
 //!
 //! One entry per line, in any order:
@@ -40,6 +44,40 @@
 //! [`ReadOptions::skip_invalid`] invalid lines are counted in [`ReadStats`]
 //! instead, and the first few kept. I/O errors always stop reading.
 //!
+//! Those errors are only seen once reading ends. To see each one as it is
+//! read (to log it on a huge or endless input, or to stop at a threshold),
+//! iterate [`entries`]: it yields every invalid line as an `Err` item and
+//! goes on, so the consumer decides.
+//!
+//! ```
+//! use std::io::Cursor;
+//! use std::net::Ipv4Addr;
+//! use ipnetx::ingest::{self, ReadError, ReadOptions};
+//! use ipnetx::ipset::IpSetBuilder;
+//!
+//! let feed = "192.0.2.0/24\n192.0.2.300\n198.51.100.0/24\nnope\n10.0.0.0/33\n203.0.113.0/24\n";
+//! let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+//! let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new(feed), &ReadOptions::new());
+//! let result = loop {
+//!     match entries.next() {
+//!         None => break Ok(()),
+//!         Some(Ok(entry)) => builder.add_range(entry.to_range()),
+//!         Some(Err(ReadError::Invalid(line))) => {
+//!             // Live: logged as soon as the line is read.
+//!             eprintln!("skipping {line}");
+//!             // Give up once more than half the lines so far are bad.
+//!             let stats = entries.stats();
+//!             if stats.invalid * 2 > stats.lines {
+//!                 break Err(format!("too many invalid lines by line {}", stats.lines));
+//!             }
+//!         }
+//!         Some(Err(io)) => break Err(io.to_string()),
+//!     }
+//! };
+//! assert_eq!(result.unwrap_err(), "too many invalid lines by line 5");
+//! assert_eq!(builder.build().len(), 2); // what was read before stopping
+//! ```
+//!
 //! # Examples
 //!
 //! ```
@@ -64,6 +102,8 @@
 //! [`IpRange::from_str`]: std::str::FromStr::from_str
 
 use std::io::BufRead;
+use std::iter::FusedIterator;
+use std::marker::PhantomData;
 use std::net::{AddrParseError, IpAddr};
 
 use crate::{
@@ -192,6 +232,10 @@ impl ReadOptions {
     /// keeping the first few in [`ReadStats::errors`], instead of stopping
     /// at the first one. I/O errors still stop reading.
     ///
+    /// A policy for [`read_set`] and [`IpSetBuilder::extend_from_reader`]:
+    /// [`entries`] ignores it, yielding every invalid line for the
+    /// consumer to handle.
+    ///
     /// # Examples
     ///
     /// ```
@@ -236,7 +280,7 @@ impl ReadOptions {
 
     /// How many invalid lines [`skip_invalid`](ReadOptions::skip_invalid)
     /// keeps in [`ReadStats::errors`]; the rest are only counted. 10 by
-    /// default.
+    /// default. Like `skip_invalid`, [`entries`] ignores it.
     ///
     /// # Examples
     ///
@@ -258,7 +302,7 @@ impl ReadOptions {
 }
 
 /// What a read did, returned by [`IpSetBuilder::extend_from_reader`] and
-/// [`read_set`].
+/// [`read_set`], and counted as it goes by [`Entries::stats`].
 ///
 /// Every line is counted once: `lines == entries + skipped + other_family
 /// + invalid`.
@@ -280,16 +324,20 @@ impl ReadOptions {
 pub struct ReadStats {
     /// Lines read, including a final line with no newline.
     pub lines: usize,
-    /// Entries added to the builder, duplicates included.
+    /// Valid entries, duplicates included: added to the builder, or
+    /// yielded by [`entries`].
     pub entries: usize,
     /// Blank and comment-only lines.
     pub skipped: usize,
     /// Entries of the other family, skipped by
     /// [`ReadOptions::skip_other_family`].
     pub other_family: usize,
-    /// Invalid lines, skipped by [`ReadOptions::skip_invalid`].
+    /// Invalid lines, skipped by [`ReadOptions::skip_invalid`], or yielded
+    /// as errors by [`entries`].
     pub invalid: usize,
-    /// The first [`ReadOptions::keep_errors`] invalid lines, in order.
+    /// The first [`ReadOptions::keep_errors`] invalid lines, in order,
+    /// kept by [`ReadOptions::skip_invalid`]. Always empty from
+    /// [`Entries::stats`], which yields them instead.
     pub errors: Vec<InvalidLine>,
 }
 
@@ -556,17 +604,18 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// [format](crate::ingest#format) of the [`ingest`](crate::ingest)
     /// module.
     ///
-    /// Lines are parsed in the reader's own buffer where they fit (else
-    /// copied into one reused buffer), never collected, and each entry is
-    /// added as it is read, so with the builder's merging, memory
-    /// follows the distinct ranges rather than the input. Wrap a file in a
-    /// [`BufReader`](std::io::BufReader).
+    /// Built on [`entries`]: lines are parsed in the reader's own buffer
+    /// where they fit (else copied into one reused buffer), never
+    /// collected, and each entry is added as it is read, so with the
+    /// builder's merging, memory follows the distinct ranges rather than
+    /// the input. Wrap a file in a [`BufReader`](std::io::BufReader).
     ///
     /// # Errors
     ///
     /// [`ReadError::Io`] if reading fails, and [`ReadError::Invalid`] at the
     /// first invalid line unless [`ReadOptions::skip_invalid`] is on. The
-    /// entries before the error stay added.
+    /// entries before the error stay added. To see each invalid line as it
+    /// is read, use [`entries`].
     ///
     /// # Examples
     ///
@@ -586,71 +635,382 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// ```
     pub fn extend_from_reader<R: BufRead>(
         &mut self,
-        mut reader: R,
+        reader: R,
         opts: &ReadOptions,
     ) -> Result<ReadStats, ReadError> {
-        let mut stats = ReadStats::default();
-        let mut buf = Vec::new();
-        loop {
-            let line = stats.lines + 1;
-            let io = |source| ReadError::Io { line, source };
-            // A line wholly in the reader's buffer is parsed in place. This
-            // is only faster (about 8% on short lines), never different: the
-            // copying path below reads the same lines the same way.
-            let fast = match reader.fill_buf() {
-                Ok(available) => match available.iter().position(|&b| b == b'\n') {
-                    Some(end) if end < MAX_LINE_LEN => Some((
-                        parse_line(skip_bom(&available[..end], line), false, opts),
-                        end + 1,
-                    )),
-                    _ => None,
-                },
-                // `read_until` below retries.
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => None,
-                Err(err) => return Err(io(err)),
-            };
-            let outcome = if let Some((outcome, used)) = fast {
-                reader.consume(used);
-                outcome
-            } else {
-                // The line spans buffer refills, is the last, or is too long.
-                buf.clear();
-                let read = std::io::Read::take(&mut reader, MAX_LINE_LEN as u64)
-                    .read_until(b'\n', &mut buf)
-                    .map_err(io)?;
-                if read == 0 {
-                    return Ok(stats);
-                }
-                let cut = buf.last() != Some(&b'\n') && read == MAX_LINE_LEN;
-                if cut {
-                    reader.skip_until(b'\n').map_err(io)?;
-                }
-                parse_line(skip_bom(&buf, line), cut, opts)
-            };
-            stats.lines = line;
-            match outcome {
-                Ok(Some(range)) => {
-                    self.add_range(range);
-                    stats.entries += 1;
-                }
-                Ok(None) => stats.skipped += 1,
-                Err((_, InvalidKind::OtherFamily)) if opts.skip_other_family => {
-                    stats.other_family += 1;
-                }
-                Err((text, kind)) => {
-                    let invalid = InvalidLine::new(line, &text, kind);
-                    if !opts.skip_invalid {
-                        return Err(ReadError::Invalid(invalid));
-                    }
-                    stats.invalid += 1;
-                    if stats.errors.len() < opts.keep_errors {
-                        stats.errors.push(invalid);
+        let mut entries = entries::<A, R>(reader, opts);
+        let mut errors = Vec::new();
+        for item in &mut entries {
+            match item {
+                Ok(entry) => self.add_range(entry.to_range()),
+                Err(ReadError::Invalid(invalid)) if opts.skip_invalid => {
+                    if errors.len() < opts.keep_errors {
+                        errors.push(invalid);
                     }
                 }
+                Err(err) => return Err(err),
             }
+        }
+        let mut stats = entries.into_stats();
+        stats.errors = errors;
+        Ok(stats)
+    }
+}
+
+/// Reads the entries in `reader` one at a time, yielding each valid entry
+/// and each invalid line in order, as it is read.
+///
+/// This is the primitive under [`read_set`] and
+/// [`IpSetBuilder::extend_from_reader`], for when a consumer must see
+/// errors as they happen: to log them live on a huge or endless input,
+/// to stop at a threshold, or to do something other than build a set.
+///
+/// - A valid entry is `Ok(`[`Entry`]`)`.
+/// - An invalid line is `Err(`[`ReadError::Invalid`]`)`, and the iterator
+///   goes on to the next line: the consumer decides whether to stop.
+/// - An entry of the other family is `Err` with
+///   [`InvalidKind::OtherFamily`], unless
+///   [`ReadOptions::skip_other_family`] is on, when it is skipped, and
+///   counted in [`ReadStats::other_family`].
+/// - **An I/O error is terminal**: it is yielded as `Err(`[`ReadError::Io`]`)`,
+///   and the iterator ends after it.
+/// - Blank and comment lines are skipped, and counted.
+///
+/// The iterator owns the reader and reads only as far as it is advanced.
+/// [`Entries::stats`] counts what it has read so far. It ignores the
+/// policy options, [`ReadOptions::skip_invalid`] and
+/// [`ReadOptions::keep_errors`], which are for the wrappers.
+///
+/// # Examples
+///
+/// Log each invalid line as it is read, and stop if more than 1% of the
+/// lines so far are invalid (after a first hundred lines):
+///
+/// ```
+/// use std::io::Cursor;
+/// use std::net::Ipv4Addr;
+/// use ipnetx::ingest::{self, ReadError, ReadOptions};
+/// use ipnetx::ipset::IpSetBuilder;
+///
+/// let feed = "192.0.2.0/24\nnot an address\n198.51.100.7\n";
+/// let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+/// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new(feed), &ReadOptions::new());
+/// while let Some(item) = entries.next() {
+///     match item {
+///         Ok(entry) => builder.add_range(entry.to_range()),
+///         Err(ReadError::Invalid(line)) => {
+///             eprintln!("skipping {line}");
+///             let stats = entries.stats();
+///             if stats.lines >= 100 && stats.invalid * 100 > stats.lines {
+///                 panic!("too many invalid lines");
+///             }
+///         }
+///         Err(io) => panic!("{io}"),
+///     }
+/// }
+/// assert_eq!(entries.stats().invalid, 1);
+/// assert_eq!(builder.build().count(), 257);
+/// ```
+pub fn entries<A: IpAddress, R: BufRead>(reader: R, opts: &ReadOptions) -> Entries<A, R> {
+    Entries {
+        reader,
+        opts: opts.clone(),
+        buf: Vec::new(),
+        stats: ReadStats::default(),
+        done: false,
+        family: PhantomData,
+    }
+}
+
+/// A valid entry read by [`entries`]: its line number and value.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Cursor;
+/// use std::net::Ipv4Addr;
+/// use ipnetx::ingest::{self, EntryValue, ReadOptions};
+///
+/// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new("\n10.1.2.3/8\n"), &ReadOptions::new());
+/// let entry = entries.next().unwrap().unwrap();
+/// assert_eq!(entry.line(), 2);
+/// assert!(matches!(entry.value(), EntryValue::Prefix(p) if p.mask() == 8));
+/// assert_eq!(entry.to_range().to_string(), "10.0.0.0..10.255.255.255");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry<A: IpAddress> {
+    line: usize,
+    value: EntryValue<A>,
+}
+
+impl<A: IpAddress> Entry<A> {
+    /// The 1-based line number.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use std::net::Ipv6Addr;
+    /// use ipnetx::ingest::{self, ReadOptions};
+    ///
+    /// let text = "# hosts\n::1\n::2\n";
+    /// let lines: Vec<usize> = ingest::entries::<Ipv6Addr, _>(Cursor::new(text), &ReadOptions::new())
+    ///     .map(|item| item.unwrap().line())
+    ///     .collect();
+    /// assert_eq!(lines, [2, 3]);
+    /// ```
+    #[must_use]
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    /// The entry as written: a prefix, a range or an address.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ingest::{self, EntryValue, ReadOptions};
+    ///
+    /// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new("10.0.0.1"), &ReadOptions::new());
+    /// let value = entries.next().unwrap().unwrap().value();
+    /// assert_eq!(value, EntryValue::Address(Ipv4Addr::new(10, 0, 0, 1)));
+    /// ```
+    #[must_use]
+    pub fn value(&self) -> EntryValue<A> {
+        self.value
+    }
+
+    /// The addresses the entry covers, as [`EntryValue::to_range`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ingest::{self, ReadOptions};
+    ///
+    /// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new("10.0.0.1"), &ReadOptions::new());
+    /// let range = entries.next().unwrap().unwrap().to_range();
+    /// assert_eq!(range.to_string(), "10.0.0.1..10.0.0.1");
+    /// ```
+    #[must_use]
+    pub fn to_range(&self) -> IpRange<A> {
+        self.value.to_range()
+    }
+}
+
+/// The value of an [`Entry`], as written on its line.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Cursor;
+/// use std::net::Ipv4Addr;
+/// use ipnetx::ingest::{self, EntryValue, ReadOptions};
+///
+/// let text = "10.0.0.0/8\n10.0.0.1..10.0.0.9\n10.0.0.1-10.0.0.9\n10.0.0.1\n";
+/// let opts = ReadOptions::new().dash_ranges(true);
+/// let kinds: Vec<&str> = ingest::entries::<Ipv4Addr, _>(Cursor::new(text), &opts)
+///     .map(|item| match item.unwrap().value() {
+///         EntryValue::Prefix(_) => "prefix",
+///         EntryValue::Range(_) => "range",
+///         EntryValue::Address(_) => "address",
+///         _ => "other",
+///     })
+///     .collect();
+/// assert_eq!(kinds, ["prefix", "range", "range", "address"]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EntryValue<A: IpAddress> {
+    /// A CIDR prefix, host bits kept as written.
+    Prefix(IpPrefix<A>),
+    /// A range, from `..` or a dash; never inverted.
+    Range(IpRange<A>),
+    /// A single address.
+    Address(A),
+}
+
+impl<A: IpAddress> EntryValue<A> {
+    /// The addresses the value covers: the prefix's network (host bits
+    /// ignored), the range, or the one address.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ingest::EntryValue;
+    /// use ipnetx::prefix::IpPrefix;
+    ///
+    /// let prefix = EntryValue::Prefix(IpPrefix::new(Ipv4Addr::new(10, 1, 2, 3), 30).unwrap());
+    /// assert_eq!(prefix.to_range().to_string(), "10.1.2.0..10.1.2.3");
+    /// let address = EntryValue::Address(Ipv4Addr::new(10, 0, 0, 1));
+    /// assert_eq!(address.to_range().to_string(), "10.0.0.1..10.0.0.1");
+    /// ```
+    #[must_use]
+    pub fn to_range(&self) -> IpRange<A> {
+        match *self {
+            Self::Prefix(prefix) => prefix.to_range(),
+            Self::Range(range) => range,
+            Self::Address(ip) => IpRange::new(ip, ip),
         }
     }
 }
+
+/// The iterator returned by [`entries`]: the entries of a reader, one per
+/// valid line, and its invalid lines, as they are read.
+///
+/// Items are `Result<`[`Entry`]`, `[`ReadError`]`>`. It is fused: once it
+/// returns `None`, at the end of the input or after an I/O error, it
+/// always does.
+pub struct Entries<A: IpAddress, R> {
+    reader: R,
+    opts: ReadOptions,
+    /// The reused buffer for lines that are not wholly in the reader's.
+    buf: Vec<u8>,
+    stats: ReadStats,
+    done: bool,
+    family: PhantomData<A>,
+}
+
+impl<A: IpAddress, R> std::fmt::Debug for Entries<A, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entries")
+            .field("opts", &self.opts)
+            .field("stats", &self.stats)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A: IpAddress, R> Entries<A, R> {
+    /// What has been read so far. [`ReadStats::errors`] is always empty
+    /// here: invalid lines are yielded, not kept.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ingest::{self, ReadOptions};
+    ///
+    /// let text = "# c\n10.0.0.1\nbad\n10.0.0.2\n";
+    /// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new(text), &ReadOptions::new());
+    /// assert!(entries.next().unwrap().is_ok());
+    /// assert_eq!((entries.stats().lines, entries.stats().entries), (2, 1));
+    /// assert!(entries.next().unwrap().is_err());
+    /// assert_eq!((entries.stats().lines, entries.stats().invalid), (3, 1));
+    /// ```
+    #[must_use]
+    pub fn stats(&self) -> &ReadStats {
+        &self.stats
+    }
+
+    /// Consumes the iterator, returning what it read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ingest::{self, ReadOptions};
+    ///
+    /// let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new("10.0.0.1\n\n"), &ReadOptions::new());
+    /// let valid = entries.by_ref().filter(Result::is_ok).count();
+    /// let stats = entries.into_stats();
+    /// assert_eq!((valid, stats.lines, stats.skipped), (1, 2, 1));
+    /// ```
+    #[must_use]
+    pub fn into_stats(self) -> ReadStats {
+        self.stats
+    }
+}
+
+impl<A: IpAddress, R: BufRead> Entries<A, R> {
+    /// Reads and parses the next line: `None` at the end of the input.
+    fn read_line(&mut self) -> Result<Option<LineOutcome<A>>, ReadError> {
+        let line = self.stats.lines + 1;
+        let io = |source| ReadError::Io { line, source };
+        let opts = &self.opts;
+        // A line wholly in the reader's buffer is parsed in place. This is
+        // only faster (about 8% on short lines), never different: the
+        // copying path below reads the same lines the same way.
+        let fast = match self.reader.fill_buf() {
+            Ok(available) => match available.iter().position(|&b| b == b'\n') {
+                Some(end) if end < MAX_LINE_LEN => Some((
+                    parse_line(skip_bom(&available[..end], line), false, opts),
+                    end + 1,
+                )),
+                _ => None,
+            },
+            // `read_until` below retries.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => None,
+            Err(err) => return Err(io(err)),
+        };
+        let outcome = if let Some((outcome, used)) = fast {
+            self.reader.consume(used);
+            outcome
+        } else {
+            // The line spans buffer refills, is the last, or is too long.
+            self.buf.clear();
+            let read = std::io::Read::take(&mut self.reader, MAX_LINE_LEN as u64)
+                .read_until(b'\n', &mut self.buf)
+                .map_err(io)?;
+            if read == 0 {
+                return Ok(None);
+            }
+            let cut = self.buf.last() != Some(&b'\n') && read == MAX_LINE_LEN;
+            if cut {
+                self.reader.skip_until(b'\n').map_err(io)?;
+            }
+            parse_line(skip_bom(&self.buf, line), cut, opts)
+        };
+        self.stats.lines = line;
+        Ok(Some(outcome))
+    }
+}
+
+impl<A: IpAddress, R: BufRead> Iterator for Entries<A, R> {
+    type Item = Result<Entry<A>, ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            let outcome = match self.read_line() {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => break,
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(err));
+                }
+            };
+            let line = self.stats.lines;
+            match outcome {
+                Ok(Some(value)) => {
+                    self.stats.entries += 1;
+                    return Some(Ok(Entry { line, value }));
+                }
+                Ok(None) => self.stats.skipped += 1,
+                Err((_, InvalidKind::OtherFamily)) if self.opts.skip_other_family => {
+                    self.stats.other_family += 1;
+                }
+                Err((text, kind)) => {
+                    self.stats.invalid += 1;
+                    return Some(Err(ReadError::Invalid(InvalidLine::new(line, &text, kind))));
+                }
+            }
+        }
+        self.done = true;
+        None
+    }
+}
+
+impl<A: IpAddress, R: BufRead> FusedIterator for Entries<A, R> {}
+
+/// A parsed line: `Ok(None)` for a blank or comment line, else the entry,
+/// or its text and why it is invalid.
+type LineOutcome<A> = Result<Option<EntryValue<A>>, (String, InvalidKind)>;
 
 /// `bytes` without the UTF-8 byte order mark that may start line 1.
 fn skip_bom(bytes: &[u8], line: usize) -> &[u8] {
@@ -667,11 +1027,7 @@ fn skip_bom(bytes: &[u8], line: usize) -> &[u8] {
 ///
 /// Comments are cut before decoding, so a comment need not be UTF-8: `#`
 /// and `;` never occur inside a multi-byte UTF-8 sequence.
-fn parse_line<A: IpAddress>(
-    line: &[u8],
-    cut: bool,
-    opts: &ReadOptions,
-) -> Result<Option<IpRange<A>>, (String, InvalidKind)> {
+fn parse_line<A: IpAddress>(line: &[u8], cut: bool, opts: &ReadOptions) -> LineOutcome<A> {
     let comment = line
         .iter()
         .position(|&b| b == b'#' || (opts.semicolon_comments && b == b';'));
@@ -693,11 +1049,14 @@ fn parse_line<A: IpAddress>(
 }
 
 /// Parses a trimmed, non-empty entry.
-fn parse_entry<A: IpAddress>(entry: &str, opts: &ReadOptions) -> Result<IpRange<A>, InvalidKind> {
+fn parse_entry<A: IpAddress>(
+    entry: &str,
+    opts: &ReadOptions,
+) -> Result<EntryValue<A>, InvalidKind> {
     if let Some((addr, _)) = entry.split_once('/') {
         return entry
             .parse::<IpPrefix<A>>()
-            .map(|p| p.to_range())
+            .map(EntryValue::Prefix)
             .map_err(|err| {
                 if err == ParsePrefixError::InvalidAddress && is_other_family::<A>(addr) {
                     InvalidKind::OtherFamily
@@ -721,7 +1080,7 @@ fn parse_entry<A: IpAddress>(entry: &str, opts: &ReadOptions) -> Result<IpRange<
         return parse_address(entry);
     };
     match range {
-        Ok(range) if range.is_valid() => Ok(range),
+        Ok(range) if range.is_valid() => Ok(EntryValue::Range(range)),
         Ok(_) => Err(InvalidKind::InvertedRange),
         // A range is of the other family only if both ends are, so that a
         // mixed range is never skipped as the other family.
@@ -732,10 +1091,10 @@ fn parse_entry<A: IpAddress>(entry: &str, opts: &ReadOptions) -> Result<IpRange<
     }
 }
 
-/// Parses a single address as a host range.
-fn parse_address<A: IpAddress>(entry: &str) -> Result<IpRange<A>, InvalidKind> {
+/// Parses a single address.
+fn parse_address<A: IpAddress>(entry: &str) -> Result<EntryValue<A>, InvalidKind> {
     match A::parse_addr(entry) {
-        Some(ip) => Ok(IpRange::new(ip, ip)),
+        Some(ip) => Ok(EntryValue::Address(ip)),
         None => Err(match entry.parse::<IpAddr>() {
             Ok(_) => InvalidKind::OtherFamily,
             Err(err) => InvalidKind::Address(err),
@@ -1622,5 +1981,286 @@ mod tests {
         assert_eq!(stats.entries, 100_000);
         assert!(builder.pending_adds() <= 4096);
         assert_eq!(builder.build(), set(&["2001:db8::/32"]));
+    }
+
+    // --- The entries iterator ---
+
+    /// The items of `entries` over `text`: line and value, or line and kind.
+    type Item<A> = Result<(usize, EntryValue<A>), (usize, InvalidKind)>;
+
+    fn items<A: IpAddress>(text: &str, opts: &ReadOptions) -> Vec<Item<A>> {
+        entries::<A, _>(Cursor::new(text), opts)
+            .map(|item| match item {
+                Ok(entry) => Ok((entry.line(), entry.value())),
+                Err(err) => {
+                    let invalid = as_invalid(&err).expect("an invalid line");
+                    Err((invalid.line(), invalid.kind().clone()))
+                }
+            })
+            .collect()
+    }
+
+    fn v4(text: &str) -> Ipv4Addr {
+        text.parse().unwrap()
+    }
+
+    fn v6(text: &str) -> Ipv6Addr {
+        text.parse().unwrap()
+    }
+
+    fn addr_error(text: &str) -> AddrParseError {
+        text.parse::<IpAddr>().unwrap_err()
+    }
+
+    // cargo test ingest::tests::test_v4_entries_interleave_errors_in_line_order
+    #[test]
+    fn test_v4_entries_interleave_errors_in_line_order() {
+        let text = "10.0.0.0/8\nbad\n# c\n10.0.0.1..10.0.0.2\n10.0.0.9..10.0.0.1\n10.0.0.5\n";
+        let got = items::<Ipv4Addr>(text, &ReadOptions::new());
+        let want: Vec<Item<Ipv4Addr>> = vec![
+            Ok((1, EntryValue::Prefix("10.0.0.0/8".parse().unwrap()))),
+            Err((2, InvalidKind::Address(addr_error("bad")))),
+            Ok((
+                4,
+                EntryValue::Range(IpRange::new(v4("10.0.0.1"), v4("10.0.0.2"))),
+            )),
+            Err((5, InvalidKind::InvertedRange)),
+            Ok((6, EntryValue::Address(v4("10.0.0.5")))),
+        ];
+        assert_eq!(got, want);
+    }
+
+    // cargo test ingest::tests::test_v6_entries_interleave_errors_in_line_order
+    #[test]
+    fn test_v6_entries_interleave_errors_in_line_order() {
+        let text = "::/0\n::g\n\n::1-::2\n::9-::1\n::5\n";
+        let opts = ReadOptions::new().dash_ranges(true);
+        let got = items::<Ipv6Addr>(text, &opts);
+        let want: Vec<Item<Ipv6Addr>> = vec![
+            Ok((1, EntryValue::Prefix("::/0".parse().unwrap()))),
+            Err((2, InvalidKind::Address(addr_error("::g")))),
+            Ok((4, EntryValue::Range(IpRange::new(v6("::1"), v6("::2"))))),
+            Err((5, InvalidKind::InvertedRange)),
+            Ok((6, EntryValue::Address(v6("::5")))),
+        ];
+        assert_eq!(got, want);
+    }
+
+    // cargo test ingest::tests::test_v4_entries_ignore_policy_options
+    #[test]
+    fn test_v4_entries_ignore_policy_options() {
+        // skip_invalid and keep_errors are for the wrappers: the iterator
+        // yields every invalid line, and keeps none.
+        let text = "a\n10.0.0.1\nb\nc\n";
+        let opts = ReadOptions::new().skip_invalid(true).keep_errors(1);
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new(text), &opts);
+        let lines: Vec<Result<usize, usize>> = entries
+            .by_ref()
+            .map(|item| item.map(|e| e.line()).map_err(|e| e.line()))
+            .collect();
+        assert_eq!(lines, [Err(1), Ok(2), Err(3), Err(4)]);
+        let stats = entries.into_stats();
+        assert_eq!((stats.lines, stats.entries, stats.invalid), (4, 1, 3));
+        assert!(stats.errors.is_empty());
+    }
+
+    // cargo test ingest::tests::test_v6_entries_ignore_policy_options
+    #[test]
+    fn test_v6_entries_ignore_policy_options() {
+        let opts = ReadOptions::new().skip_invalid(true);
+        let got = items::<Ipv6Addr>("x\n::1\n", &opts);
+        assert_eq!(got.len(), 2);
+        assert!(matches!(got[0], Err((1, InvalidKind::Address(_)))));
+    }
+
+    // cargo test ingest::tests::test_v4_entries_other_family
+    #[test]
+    fn test_v4_entries_other_family() {
+        let text = "::1\n10.0.0.1\n";
+        let got = items::<Ipv4Addr>(text, &ReadOptions::new());
+        assert_eq!(got[0], Err((1, InvalidKind::OtherFamily)));
+        let opts = ReadOptions::new().skip_other_family(true);
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new(text), &opts);
+        let first = entries.next().unwrap().unwrap();
+        assert_eq!(first.line(), 2);
+        let stats = entries.stats();
+        assert_eq!((stats.lines, stats.other_family, stats.invalid), (2, 1, 0));
+    }
+
+    // cargo test ingest::tests::test_v6_entries_other_family
+    #[test]
+    fn test_v6_entries_other_family() {
+        let text = "10.0.0.0/8\n::1\n";
+        let got = items::<Ipv6Addr>(text, &ReadOptions::new());
+        assert_eq!(got[0], Err((1, InvalidKind::OtherFamily)));
+        let opts = ReadOptions::new().skip_other_family(true);
+        assert_eq!(
+            items::<Ipv6Addr>(text, &opts),
+            [Ok((2, EntryValue::Address(v6("::1"))))]
+        );
+    }
+
+    // cargo test ingest::tests::test_v4_entries_stats_mid_stream
+    #[test]
+    fn test_v4_entries_stats_mid_stream() {
+        let text = "# c\n\n10.0.0.1\nbad\n10.0.0.2\n";
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new(text), &ReadOptions::new());
+        assert_eq!(entries.stats(), &ReadStats::default());
+        assert!(entries.next().unwrap().is_ok());
+        let stats = entries.stats();
+        assert_eq!(
+            (stats.lines, stats.skipped, stats.entries, stats.invalid),
+            (3, 2, 1, 0)
+        );
+        assert!(entries.next().unwrap().is_err());
+        assert_eq!((entries.stats().lines, entries.stats().invalid), (4, 1));
+        assert!(entries.next().unwrap().is_ok());
+        assert!(entries.next().is_none());
+        assert_eq!((entries.stats().lines, entries.stats().entries), (5, 2));
+    }
+
+    // cargo test ingest::tests::test_v6_entries_stats_mid_stream
+    #[test]
+    fn test_v6_entries_stats_mid_stream() {
+        let mut entries = entries::<Ipv6Addr, _>(Cursor::new("::1\n\n::x\n"), &ReadOptions::new());
+        assert!(entries.next().unwrap().is_ok());
+        assert_eq!(entries.stats().lines, 1);
+        assert!(entries.next().unwrap().is_err());
+        let stats = entries.stats();
+        assert_eq!((stats.lines, stats.skipped, stats.invalid), (3, 1, 1));
+    }
+
+    // cargo test ingest::tests::test_v4_entries_threshold_abort
+    #[test]
+    fn test_v4_entries_threshold_abort() {
+        // Stop at the first line where more than a quarter of the lines so
+        // far are invalid, leaving the rest of the input unread.
+        let text = "10.0.0.1\n10.0.0.2\n10.0.0.3\nbad\nbad\n10.0.0.4\n";
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new(text), &ReadOptions::new());
+        let mut aborted_at = None;
+        while let Some(item) = entries.next() {
+            match item {
+                Ok(entry) => builder.add_range(entry.to_range()),
+                Err(_) => {
+                    let stats = entries.stats();
+                    if stats.invalid * 4 > stats.lines {
+                        aborted_at = Some(stats.lines);
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(aborted_at, Some(5));
+        assert_eq!(builder.build(), set(&["10.0.0.1..10.0.0.3"]));
+        // The rest is still there to read.
+        let rest: Vec<_> = entries.map(|item| item.unwrap().line()).collect();
+        assert_eq!(rest, [6]);
+    }
+
+    // cargo test ingest::tests::test_v6_entries_threshold_abort
+    #[test]
+    fn test_v6_entries_threshold_abort() {
+        // `take_while` stops at the first invalid line.
+        let text = "::1\n::2\nbad\n::3\n";
+        let mut entries = entries::<Ipv6Addr, _>(Cursor::new(text), &ReadOptions::new());
+        let set: IpSet<Ipv6Addr> = entries
+            .by_ref()
+            .map_while(Result::ok)
+            .map(|entry| entry.to_range())
+            .collect::<IpSetBuilder<_>>()
+            .build();
+        assert_eq!(set, super::tests::set(&["::1..::2"]));
+        assert_eq!(entries.stats().invalid, 1);
+    }
+
+    // cargo test ingest::tests::test_v4_entries_empty_input
+    #[test]
+    fn test_v4_entries_empty_input() {
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new(""), &ReadOptions::new());
+        assert!(entries.next().is_none());
+        assert!(entries.next().is_none());
+        assert_eq!(entries.into_stats(), ReadStats::default());
+    }
+
+    // cargo test ingest::tests::test_v6_entries_empty_input
+    #[test]
+    fn test_v6_entries_empty_input() {
+        assert!(items::<Ipv6Addr>("", &ReadOptions::new()).is_empty());
+        assert!(items::<Ipv6Addr>("\n# only comments\n", &ReadOptions::new()).is_empty());
+    }
+
+    // cargo test ingest::tests::test_v4_entries_io_error_is_terminal
+    #[test]
+    fn test_v4_entries_io_error_is_terminal() {
+        let mut entries = entries::<Ipv4Addr, _>(failing("10.0.0.1\nbad\n"), &ReadOptions::new());
+        assert_eq!(entries.next().unwrap().unwrap().line(), 1);
+        assert_eq!(entries.next().unwrap().unwrap_err().line(), 2);
+        let err = entries.next().unwrap().unwrap_err();
+        assert!(matches!(err, ReadError::Io { line: 3, .. }));
+        // Fused: the reader would fail again, but is never asked.
+        assert!(entries.next().is_none());
+        assert!(entries.next().is_none());
+        assert_eq!(entries.stats().lines, 2);
+    }
+
+    // cargo test ingest::tests::test_v6_entries_io_error_is_terminal
+    #[test]
+    fn test_v6_entries_io_error_is_terminal() {
+        let entries = entries::<Ipv6Addr, _>(failing("::1\n"), &ReadOptions::new());
+        let kinds: Vec<bool> = entries.map(|item| item.is_ok()).collect();
+        assert_eq!(kinds, [true, false]);
+    }
+
+    // cargo test ingest::tests::test_v4_entry_values
+    #[test]
+    fn test_v4_entry_values() {
+        let prefix = EntryValue::Prefix("10.1.2.3/24".parse().unwrap());
+        assert_eq!(
+            prefix.to_range(),
+            IpRange::new(v4("10.1.2.0"), v4("10.1.2.255"))
+        );
+        let range = EntryValue::Range(IpRange::new(v4("10.0.0.1"), v4("10.0.0.9")));
+        assert_eq!(
+            range.to_range(),
+            IpRange::new(v4("10.0.0.1"), v4("10.0.0.9"))
+        );
+        let address = EntryValue::Address(v4("10.0.0.1"));
+        assert_eq!(
+            address.to_range(),
+            IpRange::new(v4("10.0.0.1"), v4("10.0.0.1"))
+        );
+        let entry = Entry {
+            line: 7,
+            value: prefix,
+        };
+        assert_eq!((entry.line(), entry.value()), (7, prefix));
+        assert_eq!(entry.to_range(), prefix.to_range());
+        // Host bits are kept as written.
+        let got = items::<Ipv4Addr>("10.1.2.3/24", &ReadOptions::new());
+        assert_eq!(got, [Ok((1, prefix))]);
+    }
+
+    // cargo test ingest::tests::test_v6_entry_values
+    #[test]
+    fn test_v6_entry_values() {
+        let prefix = EntryValue::Prefix("2001:db8::1/126".parse().unwrap());
+        assert_eq!(
+            prefix.to_range(),
+            IpRange::new(v6("2001:db8::"), v6("2001:db8::3"))
+        );
+        let address = EntryValue::Address(v6("::1"));
+        assert_eq!(address.to_range(), IpRange::new(v6("::1"), v6("::1")));
+    }
+
+    // cargo test ingest::tests::test_entries_debug
+    #[test]
+    fn test_entries_debug() {
+        let mut entries = entries::<Ipv4Addr, _>(Cursor::new("10.0.0.1\n"), &ReadOptions::new());
+        entries.next();
+        let debug = format!("{entries:?}");
+        assert!(debug.starts_with("Entries { opts: ReadOptions {"));
+        assert!(debug.contains("lines: 1"));
+        assert!(debug.ends_with("done: false, .. }"));
     }
 }

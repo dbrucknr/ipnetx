@@ -868,6 +868,37 @@ To read a file, wrap it in a `BufReader`, or add to an existing builder with
 `IpSetBuilder::extend_from_reader`. `examples/ingest.rs` reads a file or
 stdin: `cargo run --example ingest -- blocklist.txt`.
 
+Both are built on `ingest::entries`, an iterator that yields each entry and
+each invalid line as it is read, so errors can be logged live on a huge or
+endless input (`tail -f | …`), or reading stopped at a threshold. Invalid
+lines are `Err` items and the iterator goes on; an I/O error is the last
+item. `stats()` counts what has been read so far.
+
+```rust
+use std::io::Cursor;
+use std::net::Ipv4Addr;
+use ipnetx::ingest::{self, ReadError, ReadOptions};
+use ipnetx::ipset::IpSetBuilder;
+
+let feed = "192.0.2.0/24\nnope\n198.51.100.0/24\n";
+let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+let mut entries = ingest::entries::<Ipv4Addr, _>(Cursor::new(feed), &ReadOptions::new());
+while let Some(item) = entries.next() {
+    match item {
+        Ok(entry) => builder.add_range(entry.to_range()),
+        Err(ReadError::Invalid(line)) => {
+            eprintln!("skipping {line}"); // as soon as it is read
+            let stats = entries.stats();
+            if stats.invalid * 2 > stats.lines {
+                break; // more than half bad so far: give up
+            }
+        }
+        Err(io) => panic!("{io}"),
+    }
+}
+assert_eq!(builder.build().len(), 2);
+```
+
 ---
 
 ## Performance

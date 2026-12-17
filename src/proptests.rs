@@ -1146,3 +1146,78 @@ proptest! {
         prop_assert_eq!(stats6.other_family, stats4.entries);
     }
 }
+
+/// Lines that are invalid in both families.
+const BAD_LINES: [&str; 6] = ["bad", "1.2.3/8", "::g", "x..y", "1.2.3.4.5 # c", "x - y"];
+
+/// Inserts `bad` lines (positions and picks into [`BAD_LINES`]) among the
+/// lines of `text`, returning the text and the bad lines' numbers.
+fn inject_bad_lines(text: &str, bad: &[(prop::sample::Index, usize)]) -> (String, Vec<usize>) {
+    let mut lines: Vec<(String, bool)> = text
+        .split_inclusive('\n')
+        .map(|line| (line.to_string(), false))
+        .collect();
+    if let Some((last, _)) = lines.last_mut() {
+        if !last.ends_with('\n') {
+            last.push('\n');
+        }
+    }
+    for (at, pick) in bad {
+        let at = at.index(lines.len() + 1);
+        lines.insert(at, (format!("{}\n", BAD_LINES[*pick]), true));
+    }
+    let numbers = (1..=lines.len()).filter(|n| lines[n - 1].1).collect();
+    (lines.into_iter().map(|(line, _)| line).collect(), numbers)
+}
+
+/// Checks `entries` against `read_set` and `want` on `text`, whose bad
+/// lines are numbered `bad`.
+fn check_entries<A: IpAddress>(
+    text: &str,
+    bad: &[usize],
+    want: &IpSet<A>,
+) -> Result<(), TestCaseError> {
+    let opts = crate::ingest::ReadOptions::new().dash_ranges(true);
+    let mut builder = IpSetBuilder::new();
+    let mut errors = Vec::new();
+    for item in crate::ingest::entries::<A, _>(std::io::Cursor::new(text), &opts) {
+        match item {
+            Ok(entry) => builder.add_range(entry.to_range()),
+            Err(err) => errors.push(err.line()),
+        }
+    }
+    let skipping = opts.skip_invalid(true).keep_errors(usize::MAX);
+    let (read, stats) =
+        crate::ingest::read_set::<A, _>(std::io::Cursor::new(text), &skipping).unwrap();
+    let kept: Vec<usize> = stats.errors.iter().map(|e| e.line()).collect();
+    prop_assert_eq!(&errors, bad);
+    prop_assert_eq!(&kept, bad);
+    prop_assert_eq!(&builder.build(), want);
+    prop_assert_eq!(&read, want);
+    Ok(())
+}
+
+proptest! {
+    /// The `Ok` items of `entries` build what `read_set` does when skipping
+    /// invalid lines, and the `Err` items are the injected bad lines, in
+    /// order.
+    #[test]
+    fn prop_v4_entries_match_read_set(
+        lines in arb_ingest_lines(arb_ipv4(), arb_ipv4_range(), arb_ipv4_prefix()),
+        bad in proptest::collection::vec((any::<prop::sample::Index>(), 0..BAD_LINES.len()), 0..=8),
+    ) {
+        let (text, want) = render_ingest(&lines, true);
+        let (text, numbers) = inject_bad_lines(&text, &bad);
+        check_entries(&text, &numbers, &want)?;
+    }
+
+    #[test]
+    fn prop_v6_entries_match_read_set(
+        lines in arb_ingest_lines(arb_ipv6(), arb_ipv6_range_full(), arb_ipv6_prefix()),
+        bad in proptest::collection::vec((any::<prop::sample::Index>(), 0..BAD_LINES.len()), 0..=8),
+    ) {
+        let (text, want) = render_ingest(&lines, false);
+        let (text, numbers) = inject_bad_lines(&text, &bad);
+        check_entries(&text, &numbers, &want)?;
+    }
+}

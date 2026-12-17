@@ -424,6 +424,8 @@ fn bench_ipset_prefixes(c: &mut Criterion) {
 /// The input is 1M pseudo-random IPv4 `/24`..`/32` prefixes, one per line,
 /// held in memory so that only parsing and building are measured:
 ///   read_set          — `ingest::read_set` from a `Cursor`, one reused buffer.
+///   entries_builder   — `ingest::entries` into a builder by hand: the
+///                       iterator `read_set` is built on, so the same.
 ///   lines_collect     — `BufRead::lines()` (a `String` per line), parse each,
 ///                       collect into a `Vec`, then build.
 ///   str_lines_add     — `str::lines()` over the whole text (no per-line
@@ -456,6 +458,17 @@ fn bench_ingest(c: &mut Criterion) {
                 ingest::read_set::<Ipv4Addr, _>(Cursor::new(text.as_bytes()), &ReadOptions::new())
                     .unwrap();
             black_box(set)
+        });
+    });
+    group.bench_function("entries_builder", |b| {
+        b.iter(|| {
+            let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+            let entries =
+                ingest::entries::<Ipv4Addr, _>(Cursor::new(text.as_bytes()), &ReadOptions::new());
+            for entry in entries {
+                builder.add_range(entry.unwrap().to_range());
+            }
+            black_box(builder.build())
         });
     });
     group.bench_function("lines_collect", |b| {
