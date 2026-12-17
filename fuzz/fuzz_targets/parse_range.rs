@@ -17,10 +17,8 @@ fuzz_target!(|data: &[u8]| {
             .expect("Display output must re-parse");
         assert_eq!(r, reparsed, "IPv4 round-trip failed for {repr}");
 
-        // Valid ranges must have start <= end.
-        if r.is_valid() {
-            assert!(r.start() <= r.end());
-        }
+        // Parsing rejects inverted ranges, so every parsed range is valid.
+        assert!(r.is_valid(), "IPv4 parse accepted an inverted range: {s:?}");
     }
 
     if let Ok(r) = s.parse::<IpRange<Ipv6Addr>>() {
@@ -30,8 +28,6 @@ fuzz_target!(|data: &[u8]| {
             .expect("Display output must re-parse");
         assert_eq!(r, reparsed, "IPv6 round-trip failed for {repr}");
 
-        if r.is_valid() {
-            assert!(r.start() <= r.end());
-        }
+        assert!(r.is_valid(), "IPv6 parse accepted an inverted range: {s:?}");
     }
 });

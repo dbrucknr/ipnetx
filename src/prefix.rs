@@ -43,14 +43,17 @@ pub struct InvalidPrefixLen;
 /// | `"999.0.0.0/24"` | `InvalidAddress` |
 /// | `"192.168.1.0/abc"` | `InvalidMask` |
 /// | `"192.168.1.0/33"` (> 32 for IPv4) | `InvalidMask` |
+/// | `"192.168.1.0/08"`, `"192.168.1.0/+8"` (not canonical) | `InvalidMask` |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsePrefixError {
     /// The input did not contain a `/` separator.
     MissingSeparator,
     /// The part before `/` is not a valid IP address for this address family.
     InvalidAddress,
-    /// The part after `/` is not a valid decimal integer, or exceeds the
-    /// address bit width (`> 32` for IPv4, `> 128` for IPv6).
+    /// The part after `/` is not a prefix length in canonical decimal form
+    /// (`0`, or a nonzero digit followed by digits: no sign, no leading
+    /// zeros, no whitespace), or exceeds the address bit width (`> 32` for
+    /// IPv4, `> 128` for IPv6).
     InvalidMask,
 }
 
@@ -235,7 +238,12 @@ impl<A: IpAddress> std::str::FromStr for IpPrefix<A> {
     ///
     /// The address is parsed by the address family (`Ipv4Addr` or `Ipv6Addr`)
     /// determined by the turbofish or inference context. The prefix length must
-    /// be a decimal integer in `[0, A::BITS]`.
+    /// be a decimal integer in `[0, A::BITS]`, written the way
+    /// [`Display`](std::fmt::Display) writes it: no `+` sign and no leading
+    /// zeros (`/8`, not `/08` or `/+8`). The address is parsed by the standard
+    /// library, which is equally strict for IPv4 (`010.0.0.0` is rejected).
+    /// Parsing therefore accepts one spelling per IPv4 prefix, the one
+    /// `Display` prints.
     ///
     /// Host bits in the address are preserved, matching the behaviour of
     /// [`IpPrefix::new`]. Use [`.masked()`](IpPrefix::masked) on the result to
@@ -261,17 +269,31 @@ impl<A: IpAddress> std::str::FromStr for IpPrefix<A> {
     /// assert!("192.168.1.0".parse::<IpPrefix<Ipv4Addr>>().is_err());   // no slash
     /// assert!("999.0.0.0/24".parse::<IpPrefix<Ipv4Addr>>().is_err());  // bad address
     /// assert!("192.168.1.0/33".parse::<IpPrefix<Ipv4Addr>>().is_err()); // mask > 32
+    /// assert!("192.168.1.0/08".parse::<IpPrefix<Ipv4Addr>>().is_err()); // leading zero
+    /// assert!("192.168.1.0/+8".parse::<IpPrefix<Ipv4Addr>>().is_err()); // sign
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (addr_str, mask_str) = s
             .split_once('/')
             .ok_or(ParsePrefixError::MissingSeparator)?;
         let ip = A::parse_addr(addr_str).ok_or(ParsePrefixError::InvalidAddress)?;
-        let mask: u8 = mask_str
-            .parse()
-            .map_err(|_| ParsePrefixError::InvalidMask)?;
+        let mask = parse_prefix_len(mask_str).ok_or(ParsePrefixError::InvalidMask)?;
         IpPrefix::new(ip, mask).map_err(|_| ParsePrefixError::InvalidMask)
     }
+}
+
+/// Parses a prefix length in canonical decimal form: `0`, or a nonzero digit
+/// followed by at most two more digits. `u8::from_str` also accepts a leading
+/// `+` and leading zeros, which [`Display`](std::fmt::Display) never produces.
+///
+/// Returns `None` for anything else, or for a value above `u8::MAX`. The
+/// caller checks the value against the address width.
+fn parse_prefix_len(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    let canonical = matches!(bytes, [b'0'] | [b'1'..=b'9', ..])
+        && bytes.len() <= 3
+        && bytes.iter().all(u8::is_ascii_digit);
+    if canonical { s.parse().ok() } else { None }
 }
 
 #[cfg(test)]
@@ -679,6 +701,78 @@ mod tests {
         let p: IpPrefix<Ipv4Addr> = "192.168.1.100/24".parse().unwrap();
         assert_eq!(p.ip(), Ipv4Addr::new(192, 168, 1, 100));
         assert_eq!(p.mask(), 24);
+    }
+
+    // cargo test prefix::tests::test_v4_parse_rejects_non_canonical_length
+    #[test]
+    fn test_v4_parse_rejects_non_canonical_length() {
+        for s in [
+            "10.0.0.0/+8",
+            "10.0.0.0/08",
+            "10.0.0.0/008",
+            "10.0.0.0/00",
+            "10.0.0.0/-0",
+            "10.0.0.0/ 8",
+            "10.0.0.0/8 ",
+            "10.0.0.0/",
+            "10.0.0.0/0x8",
+            "10.0.0.0/8/8",
+            "10.0.0.0/032",
+            "10.0.0.0/0032",
+            "10.0.0.0/256",
+            "10.0.0.0/1000",
+            "10.0.0.0/\u{0668}",
+        ] {
+            assert_eq!(
+                s.parse::<IpPrefix<Ipv4Addr>>(),
+                Err(ParsePrefixError::InvalidMask),
+                "{s:?}"
+            );
+        }
+    }
+
+    // cargo test prefix::tests::test_v4_parse_accepts_every_canonical_length
+    #[test]
+    fn test_v4_parse_accepts_every_canonical_length() {
+        for len in 0..=32u8 {
+            let s = format!("10.0.0.0/{len}");
+            let p: IpPrefix<Ipv4Addr> = s.parse().unwrap();
+            assert_eq!(p.mask(), len);
+            assert_eq!(p.to_string(), s);
+        }
+    }
+
+    // cargo test prefix::tests::test_v6_parse_rejects_non_canonical_length
+    #[test]
+    fn test_v6_parse_rejects_non_canonical_length() {
+        for s in [
+            "2001:db8::/+32",
+            "2001:db8::/032",
+            "2001:db8::/00",
+            "2001:db8::/0128",
+            "2001:db8::/+128",
+            "2001:db8::/129",
+            "2001:db8::/256",
+            "2001:db8::/ 32",
+            "2001:db8::/",
+        ] {
+            assert_eq!(
+                s.parse::<IpPrefix<Ipv6Addr>>(),
+                Err(ParsePrefixError::InvalidMask),
+                "{s:?}"
+            );
+        }
+    }
+
+    // cargo test prefix::tests::test_v6_parse_accepts_every_canonical_length
+    #[test]
+    fn test_v6_parse_accepts_every_canonical_length() {
+        for len in 0..=128u8 {
+            let s = format!("2001:db8::/{len}");
+            let p: IpPrefix<Ipv6Addr> = s.parse().unwrap();
+            assert_eq!(p.mask(), len);
+            assert_eq!(p.to_string(), s);
+        }
     }
 
     // cargo test prefix::tests::test_v4_parse_round_trip

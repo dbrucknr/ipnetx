@@ -20,6 +20,10 @@ fuzz_target!(|data: &[u8]| {
         // mask must be in [0, 32].
         assert!(p.mask() <= 32);
 
+        // Parsing is canonical for IPv4: the address and the length each
+        // have one accepted spelling, the one Display prints.
+        assert_eq!(repr, s, "IPv4 parse accepted a non-canonical spelling");
+
         // masked() must be idempotent.
         assert_eq!(p.masked(), p.masked().masked());
     }
@@ -32,6 +36,10 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(p, reparsed, "IPv6 round-trip failed for {repr}");
 
         assert!(p.mask() <= 128);
+
+        // IPv6 addresses have many spellings, but the length has one.
+        let len = s.rsplit_once('/').map(|(_, len)| len);
+        assert_eq!(len, Some(p.mask().to_string().as_str()), "non-canonical length in {s:?}");
         assert_eq!(p.masked(), p.masked().masked());
     }
 });
