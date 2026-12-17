@@ -43,7 +43,25 @@ pub struct InvalidPrefixLen;
 /// | `"999.0.0.0/24"` | `InvalidAddress` |
 /// | `"192.168.1.0/abc"` | `InvalidMask` |
 /// | `"192.168.1.0/33"` (> 32 for IPv4) | `InvalidMask` |
+///
+/// New variants may be added in future releases: the enum is
+/// `#[non_exhaustive]`, so a `match` on it outside this crate needs a
+/// wildcard (`_ =>`) arm.
+///
+/// ```compile_fail,E0004
+/// use ipnetx::prefix::ParsePrefixError;
+///
+/// fn describe(err: ParsePrefixError) -> &'static str {
+///     match err {
+///         ParsePrefixError::MissingSeparator => "MissingSeparator",
+///         ParsePrefixError::InvalidAddress => "InvalidAddress",
+///         ParsePrefixError::InvalidMask => "InvalidMask",
+///         // Without a `_ => ...` arm this does not compile.
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParsePrefixError {
     /// The input did not contain a `/` separator.
     MissingSeparator,
@@ -947,5 +965,136 @@ mod tests {
             set.into_iter().collect::<Vec<_>>(),
             [p("::/0"), p("::5/0"), p("::1/128")]
         );
+    }
+    // cargo test prefix::tests::test_v4_prefix_ord_edges
+    #[test]
+    fn test_v4_prefix_ord_edges() {
+        let p = |s: &str| s.parse::<IpPrefix<Ipv4Addr>>().unwrap();
+        let sorted = |v: &[&str]| {
+            let mut v: Vec<_> = v.iter().map(|s| p(s)).collect();
+            v.reverse();
+            v.sort();
+            v
+        };
+        let parsed = |v: &[&str]| v.iter().map(|s| p(s)).collect::<Vec<_>>();
+
+        // /0 with different raw addresses: all share network 0.0.0.0, so the
+        // raw address alone orders them, and all sort before any /1.
+        let zeros = [
+            "0.0.0.0/0",
+            "0.0.0.1/0",
+            "128.0.0.0/0",
+            "255.255.255.255/0",
+            "0.0.0.0/1",
+        ];
+        assert_eq!(sorted(&zeros), parsed(&zeros));
+        assert_ne!(p("0.0.0.0/0"), p("255.255.255.255/0"));
+        assert_eq!(p("0.0.0.0/0").masked(), p("255.255.255.255/0").masked());
+
+        // Hosts at address 0 and at the maximum address: 0.0.0.0/0 is the
+        // smallest prefix of all, and 255.255.255.255/32 the largest.
+        let hosts = [
+            "0.0.0.0/0",
+            "0.0.0.0/32",
+            "255.255.255.255/0",
+            "255.0.0.0/8",
+            "255.255.255.254/32",
+            "255.255.255.255/32",
+        ];
+        let mut v = parsed(&hosts);
+        v.sort();
+        assert_eq!(v.first(), Some(&p("0.0.0.0/0")));
+        assert_eq!(v.last(), Some(&p("255.255.255.255/32")));
+        assert_eq!(
+            v,
+            parsed(&[
+                "0.0.0.0/0",
+                "255.255.255.255/0",
+                "0.0.0.0/32",
+                "255.0.0.0/8",
+                "255.255.255.254/32",
+                "255.255.255.255/32",
+            ])
+        );
+
+        // One network, every length: ascending by length.
+        let all: Vec<_> = (0..=32)
+            .map(|len| IpPrefix::new(Ipv4Addr::UNSPECIFIED, len).unwrap())
+            .collect();
+        let mut v = all.clone();
+        v.reverse();
+        v.sort();
+        assert_eq!(v, all);
+
+        // A /24, its two /25 halves, and the /24 written with host bits.
+        let nested = [
+            "10.0.0.0/24",
+            "10.0.0.128/24",
+            "10.0.0.0/25",
+            "10.0.0.128/25",
+        ];
+        assert_eq!(sorted(&nested), parsed(&nested));
+
+        // Raw-address tie-breaking: host bits that differ only in the lowest
+        // bit, or only in the highest host bit.
+        assert!(p("10.0.0.0/24") < p("10.0.0.1/24"));
+        assert!(p("10.0.0.0/24") < p("10.0.0.128/24"));
+        assert!(p("10.0.0.1/24") < p("10.0.0.128/24"));
+        assert!(p("10.0.0.127/24") < p("10.0.0.128/24"));
+        assert!(p("10.0.0.255/24") < p("10.0.1.0/24"));
+    }
+
+    // cargo test prefix::tests::test_v6_prefix_ord_edges
+    #[test]
+    fn test_v6_prefix_ord_edges() {
+        let p = |s: &str| s.parse::<IpPrefix<Ipv6Addr>>().unwrap();
+        let sorted = |v: &[&str]| {
+            let mut v: Vec<_> = v.iter().map(|s| p(s)).collect();
+            v.reverse();
+            v.sort();
+            v
+        };
+        let parsed = |v: &[&str]| v.iter().map(|s| p(s)).collect::<Vec<_>>();
+        let max = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+
+        let zeros = ["::/0", "::1/0", "8000::/0", &format!("{max}/0"), "::/1"];
+        assert_eq!(sorted(&zeros), parsed(&zeros));
+
+        let hosts = [
+            "::/0".to_string(),
+            "::/128".to_string(),
+            format!("{max}/0"),
+            "ff00::/8".to_string(),
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/128".to_string(),
+            format!("{max}/128"),
+        ];
+        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        let mut v = parsed(&hosts);
+        v.sort();
+        assert_eq!(v.first(), Some(&p("::/0")));
+        assert_eq!(v.last(), Some(&p(&format!("{max}/128"))));
+        assert_eq!(v[1], p(&format!("{max}/0")));
+        assert_eq!(v[2], p("::/128"));
+
+        let all: Vec<_> = (0..=128)
+            .map(|len| IpPrefix::new(Ipv6Addr::UNSPECIFIED, len).unwrap())
+            .collect();
+        let mut v = all.clone();
+        v.reverse();
+        v.sort();
+        assert_eq!(v, all);
+
+        let nested = [
+            "2001:db8::/64",
+            "2001:db8::8000:0:0:0/64",
+            "2001:db8::/65",
+            "2001:db8::8000:0:0:0/65",
+        ];
+        assert_eq!(sorted(&nested), parsed(&nested));
+
+        assert!(p("2001:db8::/64") < p("2001:db8::1/64"));
+        assert!(p("2001:db8::/64") < p("2001:db8::8000:0:0:0/64"));
+        assert!(p("2001:db8::1/64") < p("2001:db8::8000:0:0:0/64"));
+        assert!(p("2001:db8::ffff:ffff:ffff:ffff/64") < p("2001:db8:0:1::/64"));
     }
 }

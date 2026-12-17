@@ -62,7 +62,25 @@ use crate::{interfaces::IpAddress, prefix::IpPrefix};
 /// [`MaxAboveAddrBits`](Self::MaxAboveAddrBits), then
 /// [`MinAboveMax`](Self::MinAboveMax), then
 /// [`MinBelowPrefixLen`](Self::MinBelowPrefixLen).
+///
+/// New variants may be added in future releases: the enum is
+/// `#[non_exhaustive]`, so a `match` on it outside this crate needs a
+/// wildcard (`_ =>`) arm.
+///
+/// ```compile_fail,E0004
+/// use ipnetx::prefix_match::InvalidLengthRange;
+///
+/// fn describe(err: InvalidLengthRange) -> &'static str {
+///     match err {
+///         InvalidLengthRange::MaxAboveAddrBits => "MaxAboveAddrBits",
+///         InvalidLengthRange::MinAboveMax => "MinAboveMax",
+///         InvalidLengthRange::MinBelowPrefixLen => "MinBelowPrefixLen",
+///         // Without a `_ => ...` arm this does not compile.
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum InvalidLengthRange {
     /// `max_len` exceeds the address width (32 for IPv4, 128 for IPv6).
     MaxAboveAddrBits,

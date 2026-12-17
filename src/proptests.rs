@@ -1216,8 +1216,37 @@ set_ergonomics_props!(
     prop_v6_collect_into_ipset_matches_builder
 );
 
-/// Two prefixes that often share a network, so that the tie-breaking keys of
-/// the order get exercised.
+/// Derives a prefix from `a` that often shares its network, so that the
+/// tie-breaking keys of the order get exercised. `how` picks the relation;
+/// `other` supplies random bits.
+fn close_prefix<A: IpAddress>(a: IpPrefix<A>, other: IpPrefix<A>, len: u8, how: u8) -> IpPrefix<A> {
+    let net = a.to_range();
+    let host_mask = net.end().to_u128() - net.start().to_u128();
+    match how {
+        // Same address, another length.
+        0 => IpPrefix::new(a.ip(), len).unwrap(),
+        // Same network and length, host bits taken from `other`.
+        1 => {
+            let ip = net.start().to_u128() | (other.ip().to_u128() & host_mask);
+            IpPrefix::new(A::from_u128(ip), a.mask()).unwrap()
+        }
+        // Same network and length, host bits differing from `a` in only the
+        // lowest or only the highest host bit (when there are host bits).
+        2 | 3 => {
+            let bit = if how == 2 {
+                1 & host_mask
+            } else {
+                ((host_mask >> 1) + 1) & host_mask
+            };
+            IpPrefix::new(A::from_u128(a.ip().to_u128() ^ bit), a.mask()).unwrap()
+        }
+        // The same value again.
+        4 => a,
+        _ => other,
+    }
+}
+
+/// Two prefixes that often share a network.
 fn arb_close_prefix_pair<A>(
     first: impl Strategy<Value = IpPrefix<A>>,
     second: impl Strategy<Value = IpPrefix<A>>,
@@ -1226,55 +1255,160 @@ fn arb_close_prefix_pair<A>(
 where
     A: IpAddress + 'static,
 {
-    (first, second, 0..=bits, 0u8..3).prop_map(move |(a, b, len, how)| {
-        let b = match how {
-            // Same address, another length.
-            0 => IpPrefix::new(a.ip(), len).unwrap(),
-            // Same network and length, host bits taken from `b`.
-            1 => {
-                let net = a.to_range();
-                let host_mask = net.end().to_u128() - net.start().to_u128();
-                let ip = net.start().to_u128() | (b.ip().to_u128() & host_mask);
-                IpPrefix::new(A::from_u128(ip), a.mask()).unwrap()
-            }
-            _ => b,
-        };
-        (a, b)
+    (first, second, 0..=bits, 0u8..6)
+        .prop_map(|(a, other, len, how)| (a, close_prefix(a, other, len, how)))
+}
+
+/// Three prefixes, the second and third each often sharing a network with
+/// the first.
+fn arb_close_prefix_triple<A>(
+    first: impl Strategy<Value = IpPrefix<A>>,
+    second: impl Strategy<Value = IpPrefix<A>>,
+    third: impl Strategy<Value = IpPrefix<A>>,
+    bits: u8,
+) -> impl Strategy<Value = (IpPrefix<A>, IpPrefix<A>, IpPrefix<A>)>
+where
+    A: IpAddress + 'static,
+{
+    (first, second, third, 0..=bits, 0u8..6, 0..=bits, 0u8..6).prop_map(
+        |(a, x, y, len_b, how_b, len_c, how_c)| {
+            let b = close_prefix(a, x, len_b, how_b);
+            // Relate `c` to `b` half the time, so all three can share a network.
+            let base = if how_c % 2 == 0 { a } else { b };
+            (a, b, close_prefix(base, y, len_c, how_c))
+        },
+    )
+}
+
+/// Up to a dozen prefixes in clusters that share networks, with repeats.
+fn arb_close_prefix_vec<A>(
+    pair: impl Strategy<Value = (IpPrefix<A>, IpPrefix<A>)>,
+) -> impl Strategy<Value = Vec<IpPrefix<A>>>
+where
+    A: IpAddress + 'static,
+{
+    proptest::collection::vec(pair, 0..=6).prop_map(|pairs| {
+        let mut v: Vec<IpPrefix<A>> = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
+        if let Some(&first) = v.first() {
+            v.push(first);
+        }
+        v
     })
 }
 
-macro_rules! prefix_ord_props {
-    ($consistent:ident, $order:ident, $prefix:ident, $bits:expr) => {
-        proptest! {
-            #[test]
-            fn $consistent((a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)) {
-                use std::cmp::Ordering;
-                prop_assert_eq!(a.cmp(&b) == Ordering::Equal, a == b);
-                prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
-                prop_assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
-            }
+fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
 
-            #[test]
-            fn $order((a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)) {
-                let key = |p: &IpPrefix<_>| (p.masked().ip(), p.mask(), p.ip());
-                prop_assert_eq!(a.cmp(&b), key(&a).cmp(&key(&b)));
+macro_rules! prefix_ord_props {
+    ($module:ident, $prefix:ident, $bits:expr) => {
+        mod $module {
+            use super::*;
+            use std::cmp::Ordering;
+            use std::collections::{BTreeSet, HashSet};
+
+            proptest! {
+                #[test]
+                fn ord_consistent_with_eq_and_hash(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.cmp(&b) == Ordering::Equal, a == b);
+                    if a == b {
+                        prop_assert_eq!(hash_of(&a), hash_of(&b));
+                    }
+                    prop_assert_eq!(a.cmp(&a), Ordering::Equal);
+                }
+
+                #[test]
+                fn ord_is_antisymmetric_and_total(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+                    let holds = [a < b, a == b, a > b];
+                    prop_assert_eq!(holds.iter().filter(|&&h| h).count(), 1);
+                    prop_assert_eq!(a <= b, !(a > b));
+                    prop_assert_eq!(a >= b, !(a < b));
+                }
+
+                #[test]
+                fn partial_cmp_agrees_with_cmp(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+                }
+
+                #[test]
+                fn ord_is_transitive(
+                    (a, b, c) in arb_close_prefix_triple($prefix(), $prefix(), $prefix(), $bits)
+                ) {
+                    let mut v = [a, b, c];
+                    v.sort();
+                    // Sorted, so every pair in order must compare in order.
+                    prop_assert!(v[0] <= v[1] && v[1] <= v[2]);
+                    prop_assert!(v[0] <= v[2]);
+                    if v[0] < v[1] || v[1] < v[2] {
+                        prop_assert!(v[0] < v[2]);
+                    }
+                }
+
+                #[test]
+                fn ord_is_network_then_len_then_ip(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    let key = |p: &IpPrefix<_>| (p.masked().ip(), p.mask(), p.ip());
+                    prop_assert_eq!(a.cmp(&b), key(&a).cmp(&key(&b)));
+                }
+
+                #[test]
+                fn network_order_agrees_with_range_start(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(
+                        a.masked().ip().cmp(&b.masked().ip()),
+                        a.to_range().start().cmp(&b.to_range().start())
+                    );
+                    // So sorting prefixes sorts their ranges by start.
+                    if a <= b {
+                        prop_assert!(a.to_range().start() <= b.to_range().start());
+                    }
+                }
+
+                #[test]
+                fn sort_dedup_matches_hash_and_btree_sets(
+                    v in arb_close_prefix_vec(arb_close_prefix_pair($prefix(), $prefix(), $bits))
+                ) {
+                    let mut sorted = v.clone();
+                    sorted.sort();
+                    sorted.dedup();
+                    let hashed: HashSet<_> = v.iter().copied().collect();
+                    let btree: BTreeSet<_> = v.iter().copied().collect();
+                    prop_assert_eq!(sorted.len(), hashed.len());
+                    prop_assert_eq!(btree.len(), hashed.len());
+                    prop_assert_eq!(sorted.iter().copied().collect::<HashSet<_>>(), hashed);
+                    prop_assert_eq!(btree.into_iter().collect::<Vec<_>>(), sorted);
+                }
+
+                #[test]
+                fn same_network_and_len_sort_adjacent(
+                    v in arb_close_prefix_vec(arb_close_prefix_pair($prefix(), $prefix(), $bits))
+                ) {
+                    let mut sorted = v;
+                    sorted.sort();
+                    let key = |p: &IpPrefix<_>| (p.masked().ip(), p.mask());
+                    // Once a (network, length) group ends, it never reappears.
+                    let mut seen = HashSet::new();
+                    for w in sorted.chunk_by(|x, y| key(x) == key(y)) {
+                        prop_assert!(seen.insert(key(&w[0])), "group split: {:?}", key(&w[0]));
+                    }
+                }
             }
         }
     };
 }
 
-prefix_ord_props!(
-    prop_v4_prefix_ord_consistent_with_eq,
-    prop_v4_prefix_ord_is_network_then_len_then_ip,
-    arb_ipv4_prefix,
-    32
-);
-prefix_ord_props!(
-    prop_v6_prefix_ord_consistent_with_eq,
-    prop_v6_prefix_ord_is_network_then_len_then_ip,
-    arb_ipv6_prefix,
-    128
-);
+prefix_ord_props!(prop_v4_prefix_ord, arb_ipv4_prefix, 32);
+prefix_ord_props!(prop_v6_prefix_ord, arb_ipv6_prefix, 128);
 
 proptest! {
     #[test]

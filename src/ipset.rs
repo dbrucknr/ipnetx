@@ -1109,7 +1109,12 @@ fn push_merged<A: IpAddress>(ranges: &mut Vec<IpRange<A>>, (start, end): (u128, 
 /// | `[10.0.0.20..10.0.0.29, 10.0.0.0..10.0.0.9]` | `Unsorted { index: 1 }` |
 /// | `[10.0.0.0..10.0.0.9, 10.0.0.5..10.0.0.19]` | `Overlapping { index: 1 }` |
 /// | `[10.0.0.0..10.0.0.9, 10.0.0.10..10.0.0.19]` | `Adjacent { index: 1 }` |
+///
+/// New variants may be added in future releases: the enum is
+/// `#[non_exhaustive]`, so a `match` on it outside this crate needs a
+/// wildcard (`_ =>`) arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum NotNormalized {
     /// The range at `index` has `start > end`.
     InvalidRange {
