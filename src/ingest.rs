@@ -794,11 +794,17 @@ mod tests {
         read(text, &ReadOptions::new())
     }
 
-    fn invalid<A: IpAddress>(text: &str, opts: &ReadOptions) -> InvalidLine {
-        match read::<A>(text, opts) {
-            Err(ReadError::Invalid(invalid)) => invalid,
-            other => panic!("expected an invalid line, got {other:?}"),
+    /// The invalid line `err` reports, or `None` for an I/O error.
+    fn as_invalid(err: &ReadError) -> Option<&InvalidLine> {
+        match err {
+            ReadError::Invalid(invalid) => Some(invalid),
+            ReadError::Io { .. } => None,
         }
+    }
+
+    fn invalid<A: IpAddress>(text: &str, opts: &ReadOptions) -> InvalidLine {
+        let err = read::<A>(text, opts).unwrap_err();
+        as_invalid(&err).expect("an invalid line").clone()
     }
 
     fn set<A: IpAddress>(entries: &[&str]) -> IpSet<A> {
@@ -1353,10 +1359,8 @@ mod tests {
     #[test]
     fn test_v4_not_utf8() {
         let bytes = b"10.0.0.1\n10.0.0.\xff\n10.0.0.2 # caf\xe9\n".to_vec();
-        let err = match read_set::<Ipv4Addr, _>(Cursor::new(&bytes), &ReadOptions::new()) {
-            Err(ReadError::Invalid(err)) => err,
-            other => panic!("{other:?}"),
-        };
+        let err = read_set::<Ipv4Addr, _>(Cursor::new(&bytes), &ReadOptions::new()).unwrap_err();
+        let err = as_invalid(&err).expect("an invalid line");
         assert_eq!((err.line(), err.kind()), (2, &InvalidKind::NotUtf8));
         assert_eq!(err.text(), "10.0.0.\u{fffd}");
         // A comment need not be UTF-8.
@@ -1438,11 +1442,10 @@ mod tests {
         let err = builder
             .extend_from_reader(failing("10.0.0.1\n10.0.0.2\n10.0"), &ReadOptions::new())
             .unwrap_err();
-        let ReadError::Io { line, source } = &err else {
-            panic!("{err:?}")
-        };
-        assert_eq!(*line, 3);
-        assert_eq!(source.to_string(), "disk on fire");
+        assert!(
+            matches!(&err, ReadError::Io { line: 3, source } if source.to_string() == "disk on fire")
+        );
+        assert!(as_invalid(&err).is_none());
         assert_eq!(err.line(), 3);
         assert_eq!(err.to_string(), "I/O error reading line 3");
         assert_eq!(err.source().unwrap().to_string(), "disk on fire");
@@ -1491,7 +1494,7 @@ mod tests {
     #[test]
     fn test_transient_io_error_is_reported() {
         /// A reader that fails once, then reads normally: the failure must
-        /// be reported, not retried away.
+        /// be reported, not retried away, and reading can then resume.
         struct FailOnce<'a> {
             data: &'a [u8],
             failed: bool,
@@ -1505,12 +1508,20 @@ mod tests {
                 self.data.read(out)
             }
         }
-        let reader = io::BufReader::new(FailOnce {
+        let mut reader = io::BufReader::new(FailOnce {
             data: b"10.0.0.1\n",
             failed: false,
         });
-        let err = read_set::<Ipv4Addr, _>(reader, &ReadOptions::new()).unwrap_err();
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        let err = builder
+            .extend_from_reader(&mut reader, &ReadOptions::new())
+            .unwrap_err();
         assert!(matches!(err, ReadError::Io { line: 1, .. }));
+        let stats = builder
+            .extend_from_reader(&mut reader, &ReadOptions::new())
+            .unwrap();
+        assert_eq!(stats.entries, 1);
+        assert_eq!(builder.build(), set(&["10.0.0.1/32"]));
     }
 
     // cargo test ingest::tests::test_io_error_while_discarding_long_line
@@ -1562,9 +1573,7 @@ mod tests {
             let err = strict::<Ipv4Addr>(text).unwrap_err();
             assert_eq!(err.to_string(), display);
             assert_eq!(err.source().map(ToString::to_string).as_deref(), source);
-            let ReadError::Invalid(line) = err else {
-                panic!()
-            };
+            let line = as_invalid(&err).expect("an invalid line");
             assert_eq!(line.to_string(), display);
             assert_eq!(line.source().map(ToString::to_string).as_deref(), source);
         }
