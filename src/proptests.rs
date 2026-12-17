@@ -1007,3 +1007,133 @@ proptest! {
         prop_assert_eq!(eager.build(), lazy.build());
     }
 }
+
+// ── Prefix decomposition: exact and minimal ───────────────────────────────────
+
+/// Bits `0..k` set: the host part of a block of 2^k addresses.
+fn low_bits(k: u32) -> u128 {
+    u128::MAX.checked_shr(128 - k).unwrap_or(0)
+}
+
+/// Ranges whose ends are aligned to random block sizes, so spans are often
+/// exact powers of two — including spans of 2^63 or more in IPv6, which
+/// uniformly random endpoints almost never produce.
+fn arb_ipv4_range_aligned() -> impl Strategy<Value = IpRange<Ipv4Addr>> {
+    (any::<u32>(), any::<u32>(), 0u32..=32, 0u32..=32).prop_map(|(a, b, k_lo, k_hi)| {
+        let lo = (a.min(b) as u128 & !low_bits(k_lo)) as u32;
+        let hi = (a.max(b) as u128 | low_bits(k_hi)) as u32;
+        IpRange::new(Ipv4Addr::from_bits(lo), Ipv4Addr::from_bits(hi))
+    })
+}
+
+fn arb_ipv6_range_aligned() -> impl Strategy<Value = IpRange<Ipv6Addr>> {
+    (any::<u128>(), any::<u128>(), 0u32..=128, 0u32..=128).prop_map(|(a, b, k_lo, k_hi)| {
+        let lo = a.min(b) & !low_bits(k_lo);
+        let hi = a.max(b) | low_bits(k_hi);
+        IpRange::new(Ipv6Addr::from_bits(lo), Ipv6Addr::from_bits(hi))
+    })
+}
+
+/// `r.prefixes()` must tile `r` exactly, in order, with maximal blocks.
+///
+/// Aligned blocks are either nested or disjoint, so the maximal aligned blocks
+/// inside a range partition it uniquely, and that partition is the smallest
+/// possible. A block is maximal when its parent (one bit shorter) does not fit
+/// inside the range. Checking this catches a decomposition that covers the
+/// right addresses with too many, too-small prefixes.
+fn check_exact_minimal_prefixes<A: IpAddress>(r: IpRange<A>) -> Result<(), TestCaseError> {
+    let start = r.start().to_u128();
+    let end = r.end().to_u128();
+    let prefixes = r.prefixes();
+
+    prop_assert!(!prefixes.is_empty());
+    // A minimal decomposition never needs more than 2 blocks per bit.
+    prop_assert!(prefixes.len() <= 2 * A::BITS as usize);
+
+    let mut next = Some(start);
+    for p in &prefixes {
+        let block = p.to_range();
+        // No host bits set, and each block starts right after the previous one.
+        prop_assert_eq!(p.ip(), block.start());
+        prop_assert_eq!(Some(block.start().to_u128()), next);
+
+        if p.mask() > 0 {
+            let parent = IpPrefix::new(p.ip(), p.mask() - 1).unwrap().to_range();
+            let parent_fits = parent.start().to_u128() >= start && parent.end().to_u128() <= end;
+            // Maximal: the parent block must not fit inside the range.
+            prop_assert!(!parent_fits);
+        }
+
+        next = block.end().to_u128().checked_add(1);
+    }
+    prop_assert_eq!(prefixes.last().unwrap().to_range().end(), r.end());
+    Ok(())
+}
+
+// Random ranges essentially never span the whole space, so the one input that
+// decomposes to a /0 (which has no parent to check) is pinned here.
+#[test]
+fn full_space_prefixes_exact_and_minimal() {
+    let v4 = IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
+    check_exact_minimal_prefixes(v4).unwrap();
+    assert_eq!(
+        v4.prefixes(),
+        vec![IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()]
+    );
+
+    let v6 = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::from_bits(u128::MAX));
+    check_exact_minimal_prefixes(v6).unwrap();
+    assert_eq!(
+        v6.prefixes(),
+        vec![IpPrefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap()]
+    );
+}
+
+proptest! {
+    #[test]
+    fn prop_v4_range_prefixes_exact_and_minimal(r in arb_ipv4_range()) {
+        check_exact_minimal_prefixes(r)?;
+    }
+
+    #[test]
+    fn prop_v4_aligned_range_prefixes_exact_and_minimal(r in arb_ipv4_range_aligned()) {
+        check_exact_minimal_prefixes(r)?;
+    }
+
+    #[test]
+    fn prop_v6_range_prefixes_exact_and_minimal(r in arb_ipv6_range_full()) {
+        check_exact_minimal_prefixes(r)?;
+    }
+
+    #[test]
+    fn prop_v6_aligned_range_prefixes_exact_and_minimal(r in arb_ipv6_range_aligned()) {
+        check_exact_minimal_prefixes(r)?;
+    }
+}
+
+// ── Subset at range boundaries ────────────────────────────────────────────────
+
+proptest! {
+    /// Each endpoint of each stored range is in the set, so the single-address
+    /// set holding it is a subset. Random set pairs are almost never subsets of
+    /// each other, so the algebraic subset laws rarely reach these boundaries.
+    #[test]
+    fn prop_v4_range_endpoints_are_subsets(a in arb_ipv4_set()) {
+        for r in &a {
+            for ip in [r.start(), r.end()] {
+                let single: IpSetBuilder<Ipv4Addr> = std::iter::once(IpRange::new(ip, ip)).collect();
+                prop_assert!(single.build().is_subset_of(&a));
+            }
+        }
+    }
+
+    #[test]
+    fn prop_v6_range_endpoints_are_subsets(a in arb_ipv6_set_full()) {
+        for r in &a {
+            for ip in [r.start(), r.end()] {
+                let single: IpSetBuilder<Ipv6Addr> = std::iter::once(IpRange::new(ip, ip)).collect();
+                prop_assert!(single.build().is_subset_of(&a));
+            }
+        }
+    }
+}

@@ -506,6 +506,25 @@ mod tests {
         assert!(!range.is_zero());
     }
 
+    // Only one endpoint unspecified: both must be for the range to be zero.
+    // cargo test range::tests::test_v4_is_not_zero_one_end_unspecified
+    #[test]
+    fn test_v4_is_not_zero_one_end_unspecified() {
+        let start_only = IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(10, 0, 0, 0));
+        assert!(!start_only.is_zero());
+        // Inverted, but is_zero only looks at the endpoints.
+        let end_only = IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::UNSPECIFIED);
+        assert!(!end_only.is_zero());
+    }
+
+    // cargo test range::tests::test_v6_is_not_zero_one_end_unspecified
+    #[test]
+    fn test_v6_is_not_zero_one_end_unspecified() {
+        let other = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0);
+        assert!(!IpRange::new(Ipv6Addr::UNSPECIFIED, other).is_zero());
+        assert!(!IpRange::new(other, Ipv6Addr::UNSPECIFIED).is_zero());
+    }
+
     // --- Overlaps ---
 
     // cargo test range::tests::test_v4_overlaps
@@ -646,6 +665,63 @@ mod tests {
         assert_eq!(prefixes.len(), 1);
         assert_eq!(prefixes[0].ip(), Ipv6Addr::new(1, 0, 0, 0, 0, 0, 0, 0));
         assert_eq!(prefixes[0].mask(), 120);
+    }
+
+    // Spans of 2^63 addresses or more take the u128 ilog2 path in prefixes();
+    // every other test range is small enough for the u64 fast path.
+
+    // cargo test range::tests::test_v6_prefixes_aligned_slash_64
+    #[test]
+    fn test_v6_prefixes_aligned_slash_64() {
+        let range = IpRange::new(
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff),
+        );
+        let prefixes = range.prefixes();
+
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(
+            prefixes[0].ip(),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(prefixes[0].mask(), 64);
+    }
+
+    // cargo test range::tests::test_v6_prefixes_aligned_slash_32
+    #[test]
+    fn test_v6_prefixes_aligned_slash_32() {
+        let prefix = IpPrefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32).unwrap();
+        assert_eq!(prefix.to_range().prefixes(), vec![prefix]);
+    }
+
+    // cargo test range::tests::test_v6_prefixes_large_span_with_tail
+    #[test]
+    fn test_v6_prefixes_large_span_with_tail() {
+        // ::/64 plus one more address: the span (2^64) is even and its low
+        // 64 bits are zero, so truncating it to u64 would lose the size.
+        let range = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::new(0, 0, 0, 1, 0, 0, 0, 0));
+        let prefixes = range.prefixes();
+
+        assert_eq!(prefixes.len(), 2);
+        assert_eq!(prefixes[0].ip(), Ipv6Addr::UNSPECIFIED);
+        assert_eq!(prefixes[0].mask(), 64);
+        assert_eq!(prefixes[1].ip(), Ipv6Addr::new(0, 0, 0, 1, 0, 0, 0, 0));
+        assert_eq!(prefixes[1].mask(), 128);
+    }
+
+    // cargo test range::tests::test_v6_prefixes_large_span_multiple_of_2_65
+    #[test]
+    fn test_v6_prefixes_large_span_multiple_of_2_65() {
+        // ::/63 plus one more address: a span of 2^65, which has no bits set
+        // below bit 65. Only the `span >> 63` test sends it down the u128 path.
+        let range = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::new(0, 0, 0, 2, 0, 0, 0, 0));
+        let prefixes = range.prefixes();
+
+        assert_eq!(prefixes.len(), 2);
+        assert_eq!(prefixes[0].ip(), Ipv6Addr::UNSPECIFIED);
+        assert_eq!(prefixes[0].mask(), 63);
+        assert_eq!(prefixes[1].ip(), Ipv6Addr::new(0, 0, 0, 2, 0, 0, 0, 0));
+        assert_eq!(prefixes[1].mask(), 128);
     }
 
     // cargo test range::tests::test_v4_prefixes_two_coalesced_ranges
