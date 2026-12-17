@@ -1007,3 +1007,167 @@ proptest! {
         prop_assert_eq!(eager.build(), lazy.build());
     }
 }
+
+// ── Lazy prefix iteration ─────────────────────────────────────────────────────
+
+/// Checks that `prefixes` cover exactly `range`, in ascending order, and that
+/// the list is minimal: every prefix is a maximal CIDR block inside `range`,
+/// i.e. the block one bit shorter that contains it does not fit in `range`.
+fn check_exact_minimal_prefixes<A: IpAddress>(
+    range: IpRange<A>,
+    prefixes: &[IpPrefix<A>],
+) -> Result<(), TestCaseError> {
+    if !range.is_valid() {
+        prop_assert!(prefixes.is_empty());
+        return Ok(());
+    }
+    let mut expected_start = Some(range.start().to_u128());
+    for &prefix in prefixes {
+        let block = prefix.to_range();
+        prop_assert_eq!(prefix.masked(), prefix, "host bits set");
+        prop_assert_eq!(
+            Some(block.start().to_u128()),
+            expected_start,
+            "gap or overlap"
+        );
+        if prefix.mask() > 0 {
+            let parent = IpPrefix::new(prefix.ip(), prefix.mask() - 1)
+                .unwrap()
+                .masked()
+                .to_range();
+            prop_assert!(
+                parent.start() < range.start() || range.end() < parent.end(),
+                "{} is not maximal: {} also fits in {}",
+                prefix,
+                parent,
+                range
+            );
+        }
+        expected_start = block.end().to_u128().checked_add(1);
+    }
+    prop_assert_eq!(
+        expected_start,
+        range.end().to_u128().checked_add(1),
+        "prefixes stop short of the end"
+    );
+    Ok(())
+}
+
+/// Checks that `ranges` are sorted, non-overlapping and non-adjacent.
+fn check_normalized<A: IpAddress>(ranges: &[IpRange<A>]) -> Result<(), TestCaseError> {
+    for pair in ranges.windows(2) {
+        prop_assert!(pair[0].is_valid() && pair[1].is_valid());
+        prop_assert!(
+            pair[0].end().to_u128().saturating_add(1) < pair[1].start().to_u128(),
+            "{} and {} overlap or touch",
+            pair[0],
+            pair[1]
+        );
+    }
+    Ok(())
+}
+
+/// `union`, computed independently: one builder fed both sets.
+fn builder_union<A: IpAddress>(a: &IpSet<A>, b: &IpSet<A>) -> IpSet<A> {
+    let mut builder = IpSetBuilder::new();
+    builder.add_ipset(a);
+    builder.add_ipset(b);
+    builder.build()
+}
+
+proptest! {
+    #[test]
+    fn prop_v4_range_prefix_iter_matches_prefixes(
+        a in any::<u32>(),
+        b in any::<u32>(),
+    ) {
+        // Unordered endpoints, so invalid ranges are covered too.
+        let r = IpRange::new(Ipv4Addr::from_bits(a), Ipv4Addr::from_bits(b));
+        let streamed: Vec<_> = r.prefix_iter().collect();
+        check_exact_minimal_prefixes(r, &streamed)?;
+        prop_assert_eq!(streamed, r.prefixes());
+    }
+
+    #[test]
+    fn prop_v6_range_prefix_iter_matches_prefixes(
+        a in any::<u128>(),
+        b in any::<u128>(),
+    ) {
+        let r = IpRange::new(Ipv6Addr::from_bits(a), Ipv6Addr::from_bits(b));
+        let streamed: Vec<_> = r.prefix_iter().collect();
+        check_exact_minimal_prefixes(r, &streamed)?;
+        prop_assert_eq!(streamed, r.prefixes());
+    }
+
+    #[test]
+    fn prop_v6_full_range_prefix_iter_matches_prefixes(r in arb_ipv6_range_full()) {
+        let streamed: Vec<_> = r.prefix_iter().collect();
+        check_exact_minimal_prefixes(r, &streamed)?;
+        prop_assert_eq!(streamed, r.prefixes());
+    }
+
+    #[test]
+    fn prop_v4_range_prefix_iter_size_hint_holds(r in arb_ipv4_range()) {
+        let mut iter = r.prefix_iter();
+        loop {
+            let (low, high) = iter.size_hint();
+            let remaining = iter.clone().count();
+            prop_assert!(low <= remaining);
+            prop_assert!(remaining <= high.unwrap());
+            if iter.next().is_none() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn prop_v4_ipset_prefix_iter_matches_prefixes(a in arb_ipv4_set()) {
+        let streamed: Vec<_> = a.prefix_iter().collect();
+        let (low, high) = a.prefix_iter().size_hint();
+        prop_assert!(low <= streamed.len() && streamed.len() <= high.unwrap());
+        prop_assert_eq!(&streamed, &a.prefixes());
+        let per_range: Vec<_> = a.ranges().iter().flat_map(IpRange::prefixes).collect();
+        prop_assert_eq!(streamed, per_range);
+    }
+
+    #[test]
+    fn prop_v6_ipset_prefix_iter_matches_prefixes(a in arb_ipv6_set_full()) {
+        let streamed: Vec<_> = a.prefix_iter().collect();
+        let (low, high) = a.prefix_iter().size_hint();
+        prop_assert!(low <= streamed.len() && streamed.len() <= high.unwrap());
+        prop_assert_eq!(&streamed, &a.prefixes());
+        let per_range: Vec<_> = a.ranges().iter().flat_map(IpRange::prefixes).collect();
+        prop_assert_eq!(streamed, per_range);
+    }
+
+    #[test]
+    fn prop_v4_union_matches_builder_and_is_normalized(
+        a in arb_ipv4_set(),
+        b in arb_ipv4_set(),
+    ) {
+        let u = a.union(&b);
+        check_normalized(u.ranges())?;
+        prop_assert_eq!(u, builder_union(&a, &b));
+    }
+
+    #[test]
+    fn prop_v6_union_matches_builder_and_is_normalized(
+        a in arb_ipv6_set_full(),
+        b in arb_ipv6_set_full(),
+    ) {
+        let u = a.union(&b);
+        check_normalized(u.ranges())?;
+        prop_assert_eq!(u, builder_union(&a, &b));
+    }
+
+    #[test]
+    fn prop_v4_build_is_normalized(
+        ranges in proptest::collection::vec(arb_ipv4_range(), 0..=32),
+    ) {
+        let set: IpSet<Ipv4Addr> = ranges.iter().copied().collect::<IpSetBuilder<_>>().build();
+        check_normalized(set.ranges())?;
+        for range in ranges {
+            prop_assert!(set.contains_range(range));
+        }
+    }
+}

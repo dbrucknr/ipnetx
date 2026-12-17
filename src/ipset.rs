@@ -1,8 +1,8 @@
 use crate::{
     interfaces::IpAddress,
     prefix::IpPrefix,
-    range::IpRange,
-    tools::range::{merge_sorted, normalize},
+    range::{IpRange, PrefixIter},
+    tools::range::{normalize, push_coalesced},
 };
 
 /// A builder for constructing a normalized [`IpSet`].
@@ -75,8 +75,9 @@ impl<A: IpAddress> Pending<A> {
         if self.ranges.len() >= self.merge_at {
             self.ranges = normalize(std::mem::take(&mut self.ranges));
             self.merge_at = self.ranges.len().saturating_mul(2).max(self.floor);
-            // Normalizing keeps the input's allocation, so a buffer that
-            // collapsed would hold its old size until the next merge.
+            // Normalizing compacts in place and keeps the input's allocation,
+            // so a buffer that collapsed would hold its old size until the
+            // next merge.
             self.ranges.shrink_to(self.merge_at);
         }
     }
@@ -238,10 +239,17 @@ impl<A: IpAddress> IpSetBuilder<A> {
     /// The resulting [`IpSet`] contains non-overlapping ranges in ascending order.
     #[must_use]
     pub fn build(self) -> IpSet<A> {
-        let adds = IpSet::new(normalize(self.adds.ranges));
+        let mut adds = normalize(self.adds.ranges);
         if self.removes.ranges.is_empty() {
-            return adds;
+            // Normalizing compacts in place, so a buffer that collapsed still
+            // holds its pre-merge capacity. Give the excess back rather than
+            // keep it for the lifetime of the set.
+            if adds.capacity() > adds.len().saturating_mul(2) {
+                adds.shrink_to_fit();
+            }
+            return IpSet::new(adds);
         }
+        let adds = IpSet::new(adds);
         let removes = IpSet::new(normalize(self.removes.ranges));
         adds.difference(&removes)
     }
@@ -348,14 +356,48 @@ impl<A: IpAddress> IpSet<A> {
     ///
     /// Each internal range is decomposed via [`IpRange::prefixes`] and the
     /// results are concatenated in ascending address order. The returned list
-    /// can be large for sets that contain many unaligned ranges.
+    /// can be large for sets that contain many unaligned ranges; to stream it
+    /// without allocating, use [`prefix_iter`](IpSet::prefix_iter).
     #[must_use]
     pub fn prefixes(&self) -> Vec<IpPrefix<A>> {
-        let mut prefixes = Vec::<IpPrefix<A>>::new();
+        // Every range yields at least one prefix. Extending per range is
+        // measurably faster than collecting the flattened `prefix_iter`.
+        let mut prefixes = Vec::with_capacity(self.ranges.len());
         for range in &self.ranges {
-            prefixes.extend(range.prefixes());
+            prefixes.extend(range.prefix_iter());
         }
         prefixes
+    }
+
+    /// Returns a lazy iterator over the minimal list of CIDR prefixes that
+    /// exactly cover this set.
+    ///
+    /// Yields the same prefixes as [`prefixes`](IpSet::prefixes), in the same
+    /// ascending order, decomposing one stored range at a time and allocating
+    /// nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::ipset::IpSetBuilder;
+    /// use ipnetx::prefix::IpPrefix;
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+    /// builder.add_range(IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 2)));
+    /// builder.add_prefix(IpPrefix::new(Ipv4Addr::new(192, 168, 0, 0), 16).unwrap());
+    /// let set = builder.build();
+    ///
+    /// let cidrs: Vec<String> = set.prefix_iter().map(|p| p.to_string()).collect();
+    /// assert_eq!(cidrs, ["10.0.0.0/31", "10.0.0.2/32", "192.168.0.0/16"]);
+    /// ```
+    #[must_use]
+    pub fn prefix_iter(&self) -> SetPrefixIter<'_, A> {
+        SetPrefixIter {
+            ranges: self.ranges.iter(),
+            current: PrefixIter::exhausted(),
+        }
     }
 
     /// Returns `true` if `ip` is a member of this set.
@@ -659,23 +701,25 @@ impl<A: IpAddress> IpSet<A> {
     pub fn union(&self, other: &IpSet<A>) -> IpSet<A> {
         // Both sets are already sorted. Merge the two sorted slices in O(m+n)
         // via a two-pointer walk rather than concatenating and re-sorting in
-        // O((m+n) log(m+n)). merge_sorted then collapses adjacent/overlapping
-        // spans produced by the interleaving.
-        let mut merged = Vec::with_capacity(self.ranges.len() + other.ranges.len());
+        // O((m+n) log(m+n)), collapsing adjacent/overlapping spans as they are
+        // emitted so the output is normalized without a second pass.
+        let (a, b) = (&self.ranges, &other.ranges);
+        let mut merged = Vec::with_capacity(a.len() + b.len());
         let mut i = 0;
         let mut j = 0;
-        while i < self.ranges.len() && j < other.ranges.len() {
-            if self.ranges[i].start() <= other.ranges[j].start() {
-                merged.push(self.ranges[i]);
+        while i < a.len() && j < b.len() {
+            if a[i].start() <= b[j].start() {
+                push_coalesced(&mut merged, a[i]);
                 i += 1;
             } else {
-                merged.push(other.ranges[j]);
+                push_coalesced(&mut merged, b[j]);
                 j += 1;
             }
         }
-        merged.extend_from_slice(&self.ranges[i..]);
-        merged.extend_from_slice(&other.ranges[j..]);
-        IpSet::new(merge_sorted(merged))
+        for &range in a[i..].iter().chain(&b[j..]) {
+            push_coalesced(&mut merged, range);
+        }
+        IpSet::new(merged)
     }
 
     /// Returns a new set containing every address that is in `self` but not in
@@ -893,6 +937,46 @@ impl<A: IpAddress> IpSet<A> {
     }
 }
 
+/// A lazy iterator over the CIDR decomposition of an [`IpSet`].
+///
+/// Created by [`IpSet::prefix_iter`]. Yields the minimal list of prefixes
+/// that exactly cover the set, in ascending address order.
+#[derive(Debug, Clone)]
+pub struct SetPrefixIter<'a, A: IpAddress> {
+    /// The stored ranges not yet started.
+    ranges: std::slice::Iter<'a, IpRange<A>>,
+    /// The decomposition of the range in progress; exhausted between ranges.
+    current: PrefixIter<A>,
+}
+
+impl<A: IpAddress> Iterator for SetPrefixIter<'_, A> {
+    type Item = IpPrefix<A>;
+
+    fn next(&mut self) -> Option<IpPrefix<A>> {
+        loop {
+            if let Some(prefix) = self.current.next() {
+                return Some(prefix);
+            }
+            self.current = self.ranges.next()?.prefix_iter();
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        // Every stored range is valid, so each one not yet started yields at
+        // least one prefix and at most `MAX_PREFIXES`.
+        let pending = self.ranges.len();
+        let (low, high) = self.current.size_hint();
+        let high = high.and_then(|high| {
+            pending
+                .checked_mul(PrefixIter::<A>::MAX_PREFIXES)?
+                .checked_add(high)
+        });
+        (low.saturating_add(pending), high)
+    }
+}
+
+impl<A: IpAddress> std::iter::FusedIterator for SetPrefixIter<'_, A> {}
+
 impl<'a, A: IpAddress> IntoIterator for &'a IpSet<A> {
     type Item = &'a IpRange<A>;
     type IntoIter = std::slice::Iter<'a, IpRange<A>>;
@@ -1006,6 +1090,57 @@ mod tests {
             builder.build()
         };
         assert_eq!(build(2), build(usize::MAX));
+    }
+
+    // cargo test ipset::tests::test_v4_collapsed_build_releases_its_memory
+    #[test]
+    fn test_v4_collapsed_build_releases_its_memory() {
+        // 10 000 consecutive hosts merge into one range; the built set must
+        // not keep the buffer they were gathered in.
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        for index in 0..10_000_u32 {
+            builder.add_ip(Ipv4Addr::from(0x0A00_0000 + index));
+        }
+        let set = builder.build();
+        assert_eq!(set.len(), 1);
+        assert!(set.ranges.capacity() <= 2);
+    }
+
+    // cargo test ipset::tests::test_v6_collapsed_build_releases_its_memory
+    #[test]
+    fn test_v6_collapsed_build_releases_its_memory() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        for index in 0..10_000_u128 {
+            builder.add_ip(Ipv6Addr::from_bits(index));
+        }
+        let set = builder.build();
+        assert_eq!(set.len(), 1);
+        assert!(set.ranges.capacity() <= 2);
+    }
+
+    // cargo test ipset::tests::test_v4_build_keeps_a_buffer_that_did_not_collapse
+    #[test]
+    fn test_v4_build_keeps_a_buffer_that_did_not_collapse() {
+        // Exactly half full: not worth a reallocation.
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.adds.ranges.reserve_exact(4);
+        builder.add_ip(Ipv4Addr::new(10, 0, 0, 1));
+        builder.add_ip(Ipv4Addr::new(10, 0, 0, 3));
+        let set = builder.build();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.ranges.capacity(), 4);
+    }
+
+    // cargo test ipset::tests::test_v6_build_keeps_a_buffer_that_did_not_collapse
+    #[test]
+    fn test_v6_build_keeps_a_buffer_that_did_not_collapse() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        builder.adds.ranges.reserve_exact(4);
+        builder.add_ip(Ipv6Addr::from_bits(1));
+        builder.add_ip(Ipv6Addr::from_bits(3));
+        let set = builder.build();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.ranges.capacity(), 4);
     }
 
     // --- Construction ---
@@ -2405,6 +2540,116 @@ mod tests {
     fn test_v6_ipset_prefixes_empty_set() {
         let ipset = IpSetBuilder::<Ipv6Addr>::new().build();
         assert!(ipset.prefixes().is_empty());
+    }
+
+    // --- prefix_iter() ---
+
+    // cargo test ipset::tests::test_v4_ipset_prefix_iter_steps_through_ranges
+    #[test]
+    fn test_v4_ipset_prefix_iter_steps_through_ranges() {
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.add_range(IpRange::new(
+            Ipv4Addr::new(10, 0, 0, 0),
+            Ipv4Addr::new(10, 0, 0, 2),
+        ));
+        builder.add_ip(Ipv4Addr::new(10, 0, 0, 9));
+        let set = builder.build();
+        let mut iter = set.prefix_iter();
+        // Two ranges not yet started: at least one prefix each, at most 64.
+        assert_eq!(iter.size_hint(), (2, Some(128)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 0), 31).unwrap())
+        );
+        // One more from the first range, one range not yet started.
+        assert_eq!(iter.size_hint(), (2, Some(128)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (1, Some(64)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 9), 32).unwrap())
+        );
+        for _ in 0..3 {
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    // cargo test ipset::tests::test_v6_ipset_prefix_iter_steps_through_ranges
+    #[test]
+    fn test_v6_ipset_prefix_iter_steps_through_ranges() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        builder.add_range(IpRange::new(Ipv6Addr::from_bits(0), Ipv6Addr::from_bits(2)));
+        builder.add_ip(Ipv6Addr::from_bits(9));
+        let set = builder.build();
+        let mut iter = set.prefix_iter();
+        assert_eq!(iter.size_hint(), (2, Some(512)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::from_bits(0), 127).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (2, Some(512)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::from_bits(2), 128).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (1, Some(256)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::from_bits(9), 128).unwrap())
+        );
+        for _ in 0..3 {
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+            assert_eq!(iter.next(), None);
+        }
+    }
+
+    // cargo test ipset::tests::test_v4_ipset_prefix_iter_empty_set
+    #[test]
+    fn test_v4_ipset_prefix_iter_empty_set() {
+        let set = IpSetBuilder::<Ipv4Addr>::new().build();
+        let mut iter = set.prefix_iter();
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test ipset::tests::test_v6_ipset_prefix_iter_empty_set
+    #[test]
+    fn test_v6_ipset_prefix_iter_empty_set() {
+        let set = IpSetBuilder::<Ipv6Addr>::new().build();
+        let mut iter = set.prefix_iter();
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test ipset::tests::test_v4_ipset_prefix_iter_full_space
+    #[test]
+    fn test_v4_ipset_prefix_iter_full_space() {
+        let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+        builder.add_range(IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST));
+        let set = builder.build();
+        let prefixes: Vec<_> = set.prefix_iter().collect();
+        assert_eq!(prefixes, [IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()]);
+        assert_eq!(prefixes, set.prefixes());
+    }
+
+    // cargo test ipset::tests::test_v6_ipset_prefix_iter_full_space
+    #[test]
+    fn test_v6_ipset_prefix_iter_full_space() {
+        let mut builder = IpSetBuilder::<Ipv6Addr>::new();
+        builder.add_range(IpRange::new(
+            Ipv6Addr::UNSPECIFIED,
+            Ipv6Addr::from_bits(u128::MAX),
+        ));
+        let set = builder.build();
+        let prefixes: Vec<_> = set.prefix_iter().collect();
+        assert_eq!(prefixes, [IpPrefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap()]);
+        assert_eq!(prefixes, set.prefixes());
     }
 
     // --- Contains ---
