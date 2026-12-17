@@ -24,3 +24,8 @@ seeds/*/*
 !seeds/parse_prefix/slash0_v6
 !seeds/parse_prefix/doc_v6
 !seeds/parse_prefix/slash128_v6
+!seeds/decode_ipset/empty_v4
+!seeds/decode_ipset/two_blocks_v4
+!seeds/decode_ipset/full_v4
+!seeds/decode_ipset/full_v6
+!seeds/decode_ipset/both_ends_v6

@@ -829,6 +829,41 @@ assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
 assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 100)));
 ```
 
+### Binary encoding
+
+`IpSet` has a compact, canonical, versioned binary encoding for moving sets
+between processes and machines or caching them on disk. Ranges are
+delta-encoded as varints, so a set usually takes well under its in-memory size
+(about 4 bytes per range for typical IPv4 data, against 8 in memory). Each set
+has exactly one encoding, so equal sets have equal bytes. The format is
+specified in the [`encoding`](https://docs.rs/ipnetx/latest/ipnetx/encoding/)
+module docs; it is separate from (and much smaller than) any Serde format.
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::{IpSet, IpSetBuilder};
+use ipnetx::prefix::IpPrefix;
+
+let set = ["10.0.0.0/24", "10.0.2.0/24"]
+    .iter()
+    .map(|p| p.parse::<IpPrefix<Ipv4Addr>>().unwrap())
+    .collect::<IpSetBuilder<Ipv4Addr>>()
+    .build();
+
+let bytes = set.encode();
+assert_eq!(bytes.len(), 17); // 7-byte header, then 6 + 4 bytes for the two ranges
+assert_eq!(IpSet::<Ipv4Addr>::decode(&bytes).unwrap(), set);
+
+// Sets can also be streamed to any `Write` and read back from any `Read`.
+let mut file = Vec::new();
+set.encode_into(&mut file).unwrap();
+assert_eq!(IpSet::<Ipv4Addr>::decode_from(&file[..]).unwrap(), set);
+```
+
+Decoding is safe on untrusted input: it never panics, never allocates based on
+an unchecked length, and returns a `DecodeError` for anything that is not the
+canonical encoding of a set of the requested address family.
+
 ---
 
 ## Performance

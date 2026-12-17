@@ -1007,3 +1007,146 @@ proptest! {
         prop_assert_eq!(eager.build(), lazy.build());
     }
 }
+
+// ── Binary encoding ───────────────────────────────────────────────────────────
+
+/// Every range of `set` is sorted, non-overlapping and non-adjacent.
+fn is_normalized<A: IpAddress>(set: &IpSet<A>) -> bool {
+    set.ranges().iter().all(|r| r.start() <= r.end())
+        && set.ranges().windows(2).all(|w| {
+            w[0].end()
+                .to_u128()
+                .checked_add(1)
+                .is_some_and(|e| e < w[1].start().to_u128())
+        })
+}
+
+/// Up to 64 ranges, so encodings regularly need a two-byte count.
+fn arb_ipv4_set_large() -> impl Strategy<Value = IpSet<Ipv4Addr>> {
+    proptest::collection::vec(arb_ipv4_range(), 0..=64).prop_map(|ranges| {
+        ranges
+            .into_iter()
+            .collect::<IpSetBuilder<Ipv4Addr>>()
+            .build()
+    })
+}
+
+/// Two sets that are often equal: independent random sets almost never are,
+/// so half the time the second one is rebuilt from the first one's ranges in
+/// a different order and split differently.
+fn arb_set_pair<A, S>(set: fn() -> S) -> impl Strategy<Value = (IpSet<A>, IpSet<A>)>
+where
+    A: IpAddress + 'static,
+    S: Strategy<Value = IpSet<A>>,
+{
+    (set(), set(), any::<bool>()).prop_map(|(a, b, same)| {
+        if same {
+            let mut builder = IpSetBuilder::new();
+            for r in a.ranges().iter().rev() {
+                builder.add_ip(r.start());
+                builder.add_range(*r);
+            }
+            (a, builder.build())
+        } else {
+            (a, b)
+        }
+    })
+}
+
+macro_rules! encoding_props {
+    (
+        $addr:ty, $set:ident,
+        $round_trip:ident, $canonical:ident, $random_bytes:ident, $mutated:ident,
+        $truncated:ident
+    ) => {
+        proptest! {
+            #[test]
+            fn $round_trip(s in $set()) {
+                let bytes = s.encode();
+                prop_assert_eq!(bytes.len(), s.encoded_len());
+                prop_assert_eq!(IpSet::<$addr>::decode(&bytes).unwrap(), s.clone());
+                prop_assert_eq!(IpSet::<$addr>::decode_from(&bytes[..]).unwrap(), s);
+            }
+
+            #[test]
+            fn $canonical((a, b) in arb_set_pair($set)) {
+                prop_assert_eq!(a.encode() == b.encode(), a == b);
+            }
+
+            #[test]
+            fn $random_bytes(
+                body in proptest::collection::vec(any::<u8>(), 0..=96),
+                header in any::<bool>(),
+            ) {
+                // Half the inputs get a valid header so the body is reached.
+                let mut bytes = if header {
+                    let mut h = b"IPNX\x01".to_vec();
+                    h.push(if <$addr>::BITS == 32 { 4 } else { 6 });
+                    h
+                } else {
+                    Vec::new()
+                };
+                bytes.extend_from_slice(&body);
+                if let Ok(s) = IpSet::<$addr>::decode(&bytes) {
+                    prop_assert!(is_normalized(&s));
+                    // Canonical: the only accepted bytes are the encoding.
+                    prop_assert_eq!(s.encode(), bytes);
+                }
+            }
+
+            #[test]
+            fn $mutated(s in $set(), at in any::<prop::sample::Index>(), byte in any::<u8>()) {
+                // A one-byte change to a valid encoding either decodes to a
+                // set that encodes back to exactly those bytes, or fails.
+                let mut bytes = s.encode();
+                let i = at.index(bytes.len());
+                bytes[i] = byte;
+                if let Ok(t) = IpSet::<$addr>::decode(&bytes) {
+                    prop_assert!(is_normalized(&t));
+                    prop_assert_eq!(t.encode(), bytes);
+                }
+            }
+
+            #[test]
+            fn $truncated(s in $set(), cut in any::<prop::sample::Index>()) {
+                let bytes = s.encode();
+                let len = cut.index(bytes.len());
+                prop_assert!(IpSet::<$addr>::decode(&bytes[..len]).is_err());
+            }
+        }
+    };
+}
+
+encoding_props!(
+    Ipv4Addr,
+    arb_ipv4_set_large,
+    prop_v4_decode_inverts_encode,
+    prop_v4_encoding_is_canonical,
+    prop_v4_decode_random_bytes_never_panics,
+    prop_v4_decode_mutated_encoding_is_canonical_or_rejected,
+    prop_v4_truncated_encoding_is_rejected
+);
+encoding_props!(
+    Ipv6Addr,
+    arb_ipv6_set_full,
+    prop_v6_decode_inverts_encode,
+    prop_v6_encoding_is_canonical,
+    prop_v6_decode_random_bytes_never_panics,
+    prop_v6_decode_mutated_encoding_is_canonical_or_rejected,
+    prop_v6_truncated_encoding_is_rejected
+);
+
+proptest! {
+    /// Each IPv4 range costs at most 10 bytes (two 5-byte varints), plus a
+    /// header of at most 16.
+    #[test]
+    fn prop_v4_encoded_size_bound(s in arb_ipv4_set_large()) {
+        prop_assert!(s.encoded_len() <= 16 + 10 * s.len());
+    }
+
+    /// Each IPv6 range costs at most 38 bytes (two 19-byte varints).
+    #[test]
+    fn prop_v6_encoded_size_bound(s in arb_ipv6_set_full()) {
+        prop_assert!(s.encoded_len() <= 16 + 38 * s.len());
+    }
+}

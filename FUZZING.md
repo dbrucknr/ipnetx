@@ -1,6 +1,6 @@
 # Fuzz Testing
 
-`ipnetx` uses [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) for fuzz testing. Four targets cover the public API surface:
+`ipnetx` uses [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) for fuzz testing. Five targets cover the public API surface:
 
 | Target | What it tests |
 |---|---|
@@ -8,6 +8,7 @@
 | `parse_prefix` | `IpPrefix::from_str` for IPv4 and IPv6 — same round-trip + `masked()` idempotency |
 | `ipset_ops` | Set algebra (`union`, `intersection`, `difference`, `complement`) — verifies commutativity, De Morgan's laws, inclusion–exclusion, and the normalization invariant |
 | `ipset_builder` | `IpSetBuilder` add/remove operations — verifies the normalization invariant holds after arbitrary sequences of mutations |
+| `decode_ipset` | `IpSet::decode` / `decode_from` on arbitrary bytes, as IPv4 and IPv6 — verifies no panics, that every decoded set is normalized, and that it re-encodes to exactly the input bytes (the encoding is canonical) |
 
 ## Prerequisites
 

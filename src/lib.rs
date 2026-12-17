@@ -33,6 +33,7 @@
 //! assert!(!set.contains_ip(Ipv4Addr::new(172, 16, 0, 1)));
 //! ```
 
+pub mod encoding;
 pub mod interfaces;
 pub mod ipset;
 pub mod prefix;

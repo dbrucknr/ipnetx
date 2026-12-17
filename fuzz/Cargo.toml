@@ -41,3 +41,9 @@ name = "ipset_builder"
 path = "fuzz_targets/ipset_builder.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "decode_ipset"
+path = "fuzz_targets/decode_ipset.rs"
+test = false
+doc = false

@@ -10,7 +10,7 @@
 //!   cargo bench --bench ipset
 //! (output lands in target/criterion/report/index.html)
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use ipnetx::ipset::{IpSet, IpSetBuilder};
 use ipnetx::prefix::IpPrefix;
 use ipnetx::range::IpRange;
@@ -418,6 +418,127 @@ fn bench_ipset_prefixes(c: &mut Criterion) {
     group.finish();
 }
 
+/// Number of ranges in each binary encoding benchmark set.
+const ENCODING_RANGES: u32 = 1_000_000;
+
+/// A cheap deterministic pseudo-random sequence (SplitMix64), so the
+/// benchmark sets are irregular but identical on every run.
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Benchmark sets with their names.
+type Named<A> = Vec<(&'static str, IpSet<A>)>;
+
+/// The sets the encoding benchmarks run on, each of exactly
+/// [`ENCODING_RANGES`] stored ranges:
+///
+///   v4_blocks — /24s with a /24 gap between them (the cheapest IPv4 case).
+///   v4_random — one range of random offset and length in each 4096-address
+///               slot of the whole IPv4 space.
+///   v6_blocks — /48s with a /48 gap between them, inside 2000::/3.
+///   v6_random — one range of random offset and length (up to 2⁶⁴) in each
+///               2⁸⁰-address slot inside 2000::/3.
+fn encoding_sets() -> (Named<Ipv4Addr>, Named<Ipv6Addr>) {
+    let n = ENCODING_RANGES;
+    let mut rng = 1u64;
+    let v4_blocks = (0..n).map(|i| {
+        let start = i * 512;
+        IpRange::new(Ipv4Addr::from_bits(start), Ipv4Addr::from_bits(start + 255))
+    });
+    let v4_random: Vec<_> = (0..n)
+        .map(|i| {
+            let r = splitmix(&mut rng);
+            let start = i * 4096 + (r % 2048) as u32;
+            let len = ((r >> 32) % 2047) as u32;
+            IpRange::new(Ipv4Addr::from_bits(start), Ipv4Addr::from_bits(start + len))
+        })
+        .collect();
+    let base = 0x2000u128 << 112;
+    let v6_blocks = (0..n as u128).map(|i| {
+        let start = base | (i * 2) << 80;
+        IpRange::new(
+            Ipv6Addr::from_bits(start),
+            Ipv6Addr::from_bits(start + (1 << 80) - 1),
+        )
+    });
+    let v6_random: Vec<_> = (0..n as u128)
+        .map(|i| {
+            let r = splitmix(&mut rng) as u128;
+            let start = base | (i << 80) | (r << 8);
+            let len = splitmix(&mut rng) as u128;
+            IpRange::new(Ipv6Addr::from_bits(start), Ipv6Addr::from_bits(start + len))
+        })
+        .collect();
+    let build4 = |it: &mut dyn Iterator<Item = IpRange<Ipv4Addr>>| {
+        let set = it.collect::<IpSetBuilder<_>>().build();
+        assert_eq!(set.len(), n as usize, "encoding sets must not merge ranges");
+        set
+    };
+    let build6 = |it: &mut dyn Iterator<Item = IpRange<Ipv6Addr>>| {
+        let set = it.collect::<IpSetBuilder<_>>().build();
+        assert_eq!(set.len(), n as usize, "encoding sets must not merge ranges");
+        set
+    };
+    (
+        vec![
+            ("v4_blocks", build4(&mut v4_blocks.into_iter())),
+            ("v4_random", build4(&mut v4_random.into_iter())),
+        ],
+        vec![
+            ("v6_blocks", build6(&mut v6_blocks.into_iter())),
+            ("v6_random", build6(&mut v6_random.into_iter())),
+        ],
+    )
+}
+
+/// `encode` / `decode` of 1M-range sets — linear in the number of ranges.
+///
+/// Throughput is reported in ranges per second; the encoded size per range
+/// is printed next to the in-memory size (8 bytes per IPv4 range, 32 per
+/// IPv6 range) when the benchmark starts.
+fn bench_encoding(c: &mut Criterion) {
+    fn run<A: ipnetx::interfaces::IpAddress>(
+        group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+        name: &str,
+        set: &IpSet<A>,
+    ) {
+        let bytes = set.encode();
+        eprintln!(
+            "{name}: {} ranges, {} bytes encoded, {:.2} bytes/range (in memory: {} bytes/range)",
+            set.len(),
+            bytes.len(),
+            bytes.len() as f64 / set.len() as f64,
+            std::mem::size_of::<IpRange<A>>(),
+        );
+        group.bench_function(BenchmarkId::new("encode", name), |b| {
+            b.iter(|| black_box(black_box(set).encode()));
+        });
+        group.bench_function(BenchmarkId::new("decode", name), |b| {
+            b.iter(|| black_box(IpSet::<A>::decode(black_box(&bytes)).unwrap()));
+        });
+        group.bench_function(BenchmarkId::new("decode_from", name), |b| {
+            b.iter(|| black_box(IpSet::<A>::decode_from(black_box(&bytes[..])).unwrap()));
+        });
+    }
+
+    let (v4, v6) = encoding_sets();
+    let mut group = c.benchmark_group("encoding");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(u64::from(ENCODING_RANGES)));
+    for (name, set) in &v4 {
+        run(&mut group, name, set);
+    }
+    for (name, set) in &v6 {
+        run(&mut group, name, set);
+    }
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 
 criterion_group!(
@@ -435,5 +556,6 @@ criterion_group!(
     bench_is_subset_of,
     bench_iprange_prefixes,
     bench_ipset_prefixes,
+    bench_encoding,
 );
 criterion_main!(benches);
