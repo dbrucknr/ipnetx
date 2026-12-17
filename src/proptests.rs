@@ -1007,3 +1007,188 @@ proptest! {
         prop_assert_eq!(eager.build(), lazy.build());
     }
 }
+
+// ── Combining and partitioning ────────────────────────────────────────────────
+
+fn arb_v4_boundaries() -> impl Strategy<Value = Vec<Ipv4Addr>> {
+    proptest::collection::vec(
+        prop_oneof![
+            1 => Just(Ipv4Addr::UNSPECIFIED),
+            1 => Just(Ipv4Addr::BROADCAST),
+            6 => arb_ipv4(),
+        ],
+        0..=8,
+    )
+}
+
+fn arb_v6_boundaries() -> impl Strategy<Value = Vec<Ipv6Addr>> {
+    proptest::collection::vec(
+        prop_oneof![
+            1 => Just(Ipv6Addr::UNSPECIFIED),
+            1 => Just(Ipv6Addr::from_bits(u128::MAX)),
+            6 => arb_ipv6(),
+        ],
+        0..=8,
+    )
+}
+
+/// Builds `ops` the plain way and the partitioned way (split every add and
+/// remove at the boundaries, build each bucket on its own, join the buckets
+/// with `from_disjoint_parts`) and returns both results.
+fn build_both_ways<A: IpAddress>(
+    ops: &[(bool, IpRange<A>)],
+    boundaries: Vec<A>,
+) -> (IpSet<A>, IpSet<A>) {
+    let partitioner = crate::partition::Partitioner::new(boundaries);
+    let mut plain = IpSetBuilder::new();
+    let mut buckets: Vec<IpSetBuilder<A>> = (0..partitioner.bucket_count())
+        .map(|_| IpSetBuilder::new())
+        .collect();
+    for &(add, range) in ops {
+        if add {
+            plain.add_range(range);
+        } else {
+            plain.remove_range(range);
+        }
+        for (bucket, piece) in partitioner.split(range) {
+            if add {
+                buckets[bucket].add_range(piece);
+            } else {
+                buckets[bucket].remove_range(piece);
+            }
+        }
+    }
+    let joined = IpSet::from_disjoint_parts(buckets.into_iter().map(IpSetBuilder::build))
+        .expect("buckets are disjoint and in address order");
+    (plain.build(), joined)
+}
+
+/// Checks that `split` cuts `range` into contiguous, non-empty pieces that
+/// each lie inside their (ascending) bucket.
+fn check_split<A: IpAddress>(
+    partitioner: &crate::partition::Partitioner<A>,
+    range: IpRange<A>,
+) -> Result<(), TestCaseError> {
+    let pieces: Vec<_> = partitioner.split(range).collect();
+    prop_assert!(!pieces.is_empty());
+    prop_assert_eq!(pieces[0].1.start(), range.start());
+    prop_assert_eq!(pieces[pieces.len() - 1].1.end(), range.end());
+    prop_assert_eq!(pieces[0].0, partitioner.bucket(range.start()));
+    for (bucket, piece) in &pieces {
+        let bounds = partitioner.bucket_range(*bucket).unwrap();
+        prop_assert!(piece.is_valid());
+        prop_assert!(bounds.start() <= piece.start() && piece.end() <= bounds.end());
+    }
+    for pair in pieces.windows(2) {
+        prop_assert_eq!(pair[1].0, pair[0].0 + 1);
+        prop_assert_eq!(pair[1].1.start().to_u128(), pair[0].1.end().to_u128() + 1);
+    }
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn prop_v4_union_all_is_fold_of_union(
+        sets in proptest::collection::vec(arb_ipv4_set(), 0..=8),
+    ) {
+        let folded = sets.iter().fold(empty_v4(), |acc, s| acc.union(s));
+        prop_assert_eq!(IpSet::union_all(&sets), folded);
+    }
+
+    #[test]
+    fn prop_v6_union_all_is_fold_of_union(
+        sets in proptest::collection::vec(arb_ipv6_set_full(), 0..=8),
+    ) {
+        let folded = sets.iter().fold(empty_v6(), |acc, s| acc.union(s));
+        prop_assert_eq!(IpSet::union_all(&sets), folded);
+    }
+
+    #[test]
+    fn prop_v4_union_all_ignores_order(
+        sets in proptest::collection::vec(arb_ipv4_set(), 0..=8),
+    ) {
+        prop_assert_eq!(IpSet::union_all(sets.iter().rev()), IpSet::union_all(&sets));
+    }
+
+    #[test]
+    fn prop_v4_from_disjoint_parts_of_partitioned_set(
+        set in arb_ipv4_set(),
+        boundaries in arb_v4_boundaries(),
+    ) {
+        let partitioner = crate::partition::Partitioner::new(boundaries);
+        let parts = (0..partitioner.bucket_count()).map(|i| {
+            let bucket = partitioner.bucket_range(i).unwrap();
+            set.intersection(&[bucket].into_iter().collect::<IpSetBuilder<_>>().build())
+        });
+        prop_assert_eq!(IpSet::from_disjoint_parts(parts).unwrap(), set);
+    }
+
+    #[test]
+    fn prop_v6_from_disjoint_parts_of_partitioned_set(
+        set in arb_ipv6_set_full(),
+        boundaries in arb_v6_boundaries(),
+    ) {
+        let partitioner = crate::partition::Partitioner::new(boundaries);
+        let parts = (0..partitioner.bucket_count()).map(|i| {
+            let bucket = partitioner.bucket_range(i).unwrap();
+            set.intersection(&[bucket].into_iter().collect::<IpSetBuilder<_>>().build())
+        });
+        prop_assert_eq!(IpSet::from_disjoint_parts(parts).unwrap(), set);
+    }
+
+    #[test]
+    fn prop_v4_from_disjoint_parts_rejects_overlap(a in arb_ipv4_set(), b in arb_ipv4_set()) {
+        // Accepted exactly when every address of `b` comes after all of `a`.
+        let ordered = match (a.ranges().last(), b.ranges().first()) {
+            (Some(last), Some(first)) => last.end() < first.start(),
+            _ => true,
+        };
+        let joined = IpSet::from_disjoint_parts([a.clone(), b.clone()]);
+        prop_assert_eq!(joined.is_ok(), ordered);
+        if let Ok(joined) = joined {
+            prop_assert_eq!(joined, a.union(&b));
+        }
+    }
+
+    #[test]
+    fn prop_v4_partitioned_build_equals_build(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv4_range()), 0..=32),
+        boundaries in arb_v4_boundaries(),
+    ) {
+        let (plain, joined) = build_both_ways(&ops, boundaries);
+        prop_assert_eq!(joined, plain);
+    }
+
+    #[test]
+    fn prop_v6_partitioned_build_equals_build(
+        ops in proptest::collection::vec((any::<bool>(), arb_ipv6_range_full()), 0..=32),
+        boundaries in arb_v6_boundaries(),
+    ) {
+        let (plain, joined) = build_both_ways(&ops, boundaries);
+        prop_assert_eq!(joined, plain);
+    }
+
+    #[test]
+    fn prop_v4_split_pieces_tile_the_range(
+        range in arb_ipv4_range(),
+        boundaries in arb_v4_boundaries(),
+    ) {
+        check_split(&crate::partition::Partitioner::new(boundaries), range)?;
+    }
+
+    #[test]
+    fn prop_v6_split_pieces_tile_the_range(
+        range in arb_ipv6_range_full(),
+        boundaries in arb_v6_boundaries(),
+    ) {
+        check_split(&crate::partition::Partitioner::new(boundaries), range)?;
+    }
+
+    #[test]
+    fn prop_v4_bucket_range_contains_ip(ip in arb_ipv4(), boundaries in arb_v4_boundaries()) {
+        let partitioner = crate::partition::Partitioner::new(boundaries);
+        let bucket = partitioner.bucket(ip);
+        prop_assert!(bucket < partitioner.bucket_count());
+        prop_assert!(partitioner.bucket_range(bucket).unwrap().contains(ip));
+    }
+}

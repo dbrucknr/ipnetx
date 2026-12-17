@@ -5,6 +5,9 @@ use crate::{
     tools::range::{merge_sorted, normalize},
 };
 
+mod combine;
+pub use combine::DisjointPartsError;
+
 /// A builder for constructing a normalized [`IpSet`].
 ///
 /// Ranges and prefixes may be added or removed in any order and any

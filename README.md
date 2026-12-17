@@ -829,6 +829,68 @@ assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
 assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 100)));
 ```
 
+### Combining many sets at once
+
+`IpSet::union_all` merges any number of sets in O(N log k) — a balanced tree
+of pairwise merges — where folding with `union` costs O(k·N) because it
+rewrites the growing result once per set:
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::{IpSet, IpSetBuilder};
+use ipnetx::prefix::IpPrefix;
+
+let set = |s: &str| -> IpSet<Ipv4Addr> {
+    [s.parse::<IpPrefix<Ipv4Addr>>().unwrap()].into_iter().collect::<IpSetBuilder<_>>().build()
+};
+let feeds = vec![set("10.0.0.0/24"), set("10.0.1.0/24"), set("192.168.0.0/16")];
+let all = IpSet::union_all(&feeds);
+assert_eq!(all.len(), 2); // 10.0.0.0/23 and 192.168.0.0/16
+```
+
+When the sets are already in address order and don't overlap — for example,
+one per slice of the address space — `IpSet::from_disjoint_parts` joins them in
+O(N), merging only where one part ends right before the next begins. It
+returns a `DisjointPartsError` if a part starts at or before the end of the
+part before it.
+
+### Partitioning the address space
+
+A `Partitioner` cuts the address space into contiguous buckets at boundary
+addresses. `split` cuts a range at the boundaries it crosses, so you can route
+every input range to its bucket, build each bucket independently (on separate
+threads, processes or machines), and join the results with
+`from_disjoint_parts`. The result is the same set a single builder produces:
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::{IpSet, IpSetBuilder};
+use ipnetx::partition::Partitioner;
+use ipnetx::range::IpRange;
+
+let inputs = [
+    IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 255, 255, 255)),
+    IpRange::new(Ipv4Addr::new(100, 0, 0, 0), Ipv4Addr::new(200, 0, 0, 0)), // crosses 128.0.0.0
+];
+
+let partitioner = Partitioner::new([Ipv4Addr::new(64, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0)]);
+assert_eq!(partitioner.bucket_count(), 3);
+
+let mut buckets: Vec<IpSetBuilder<Ipv4Addr>> =
+    (0..partitioner.bucket_count()).map(|_| IpSetBuilder::new()).collect();
+for range in inputs {
+    for (bucket, piece) in partitioner.split(range) {
+        buckets[bucket].add_range(piece);
+    }
+}
+let joined = IpSet::from_disjoint_parts(buckets.into_iter().map(IpSetBuilder::build)).unwrap();
+
+assert_eq!(joined, inputs.into_iter().collect::<IpSetBuilder<_>>().build());
+```
+
+Removals work the same way: split them with the same partitioner and queue
+each piece on its bucket's builder.
+
 ---
 
 ## Performance

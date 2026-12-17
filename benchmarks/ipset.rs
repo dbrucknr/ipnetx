@@ -418,6 +418,64 @@ fn bench_ipset_prefixes(c: &mut Criterion) {
     group.finish();
 }
 
+/// `IpSet::union_all` vs a fold of `IpSet::union`, combining `k` sets of
+/// 1 000 separated /24-sized blocks each (`1 000 · k` ranges in the result).
+///
+/// Two layouts:
+///   interleaved — set `j` holds blocks `j, j + k, j + 2k, ...`, so every set
+///                 contributes to every region of the result (worst case for
+///                 the merge: the next range always comes from another set).
+///   clustered   — set `j` holds blocks `1 000·j ..`, so each set covers its
+///                 own region (feeds or buckets that rarely overlap).
+///
+/// A fold rewrites its growing accumulator once per set, O(k·N);
+/// `union_all` is O(N log k).
+fn bench_union_all(c: &mut Criterion) {
+    const PER_SET: u32 = 1_000;
+    let block = |idx: u32| {
+        let start = idx * 512;
+        IpRange::new(Ipv4Addr::from_bits(start), Ipv4Addr::from_bits(start + 255))
+    };
+    let mut group = c.benchmark_group("union_all");
+    for &k in &[8u32, 64] {
+        for (layout, index) in [
+            (
+                "interleaved",
+                (|i, j, k| i * k + j) as fn(u32, u32, u32) -> u32,
+            ),
+            ("clustered", |i, j, _| j * PER_SET + i),
+        ] {
+            let sets: Vec<IpSet<Ipv4Addr>> = (0..k)
+                .map(|j| {
+                    (0..PER_SET)
+                        .map(|i| block(index(i, j, k)))
+                        .collect::<IpSetBuilder<_>>()
+                        .build()
+                })
+                .collect();
+            assert_eq!(IpSet::union_all(&sets).len(), (PER_SET * k) as usize);
+            group.bench_with_input(
+                BenchmarkId::new(format!("union_all/{layout}"), k),
+                &sets,
+                |b, sets| b.iter(|| black_box(IpSet::union_all(sets))),
+            );
+            group.bench_with_input(
+                BenchmarkId::new(format!("fold_union/{layout}"), k),
+                &sets,
+                |b, sets| {
+                    b.iter(|| {
+                        black_box(
+                            sets.iter()
+                                .fold(IpSetBuilder::new().build(), |acc, s| acc.union(s)),
+                        )
+                    })
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 
 criterion_group!(
@@ -435,5 +493,6 @@ criterion_group!(
     bench_is_subset_of,
     bench_iprange_prefixes,
     bench_ipset_prefixes,
+    bench_union_all,
 );
 criterion_main!(benches);
