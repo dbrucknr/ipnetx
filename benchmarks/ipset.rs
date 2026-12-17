@@ -232,6 +232,27 @@ fn bench_build(c: &mut Criterion) {
     group.finish();
 }
 
+/// `IpSetBuilder::build` with heavy collapse — `size` consecutive single
+/// addresses that normalize to one stored range. Stresses the merge pass and
+/// the memory a collapsed buffer retains, rather than the sort.
+fn bench_build_collapse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("build_collapse");
+    for &size in &[1_000u32, 10_000, 100_000] {
+        group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
+            b.iter(|| {
+                let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+                for i in (0..size).rev() {
+                    builder.add_ip(Ipv4Addr::from(0x0A00_0000 + i));
+                }
+                let set = builder.build();
+                assert_eq!(set.len(), 1);
+                black_box(set)
+            });
+        });
+    }
+    group.finish();
+}
+
 /// `union` — two-pointer merge + collapse; O(m + n).
 fn bench_union(c: &mut Criterion) {
     let mut group = c.benchmark_group("union");
@@ -418,6 +439,52 @@ fn bench_ipset_prefixes(c: &mut Criterion) {
     group.finish();
 }
 
+/// `IpRange::prefix_iter` — the lazy counterpart of `iprange_prefixes`,
+/// consuming every prefix without collecting them.
+fn bench_iprange_prefix_iter(c: &mut Criterion) {
+    let mut group = c.benchmark_group("iprange_prefix_iter");
+    let aligned = IpRange::new(
+        Ipv4Addr::new(192, 168, 1, 0),
+        Ipv4Addr::new(192, 168, 1, 255),
+    );
+    let unaligned = IpRange::new(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 254));
+    for (name, range) in [("aligned", aligned), ("unaligned", unaligned)] {
+        group.bench_with_input(BenchmarkId::from_parameter(name), &range, |b, r| {
+            b.iter(|| {
+                for prefix in black_box(r).prefix_iter() {
+                    black_box(prefix);
+                }
+            });
+        });
+    }
+    group.finish();
+}
+
+/// `IpSet::prefix_iter` — the lazy counterpart of `ipset_prefixes`, same
+/// sets, consuming every prefix without collecting them.
+fn bench_ipset_prefix_iter(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ipset_prefix_iter");
+    for &size in &[100u32, 1_000, 10_000] {
+        let aligned = make_set(0, size);
+        group.bench_with_input(BenchmarkId::new("aligned", size), &size, |b, _| {
+            b.iter(|| {
+                for prefix in black_box(&aligned).prefix_iter() {
+                    black_box(prefix);
+                }
+            });
+        });
+        let unaligned = make_unaligned_set(size);
+        group.bench_with_input(BenchmarkId::new("unaligned", size), &size, |b, _| {
+            b.iter(|| {
+                for prefix in black_box(&unaligned).prefix_iter() {
+                    black_box(prefix);
+                }
+            });
+        });
+    }
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 
 criterion_group!(
@@ -425,6 +492,7 @@ criterion_group!(
     bench_contains_ip,
     bench_contains_prefix,
     bench_build,
+    bench_build_collapse,
     bench_build_with_removals,
     bench_union,
     bench_union_sparse,
@@ -435,5 +503,7 @@ criterion_group!(
     bench_is_subset_of,
     bench_iprange_prefixes,
     bench_ipset_prefixes,
+    bench_iprange_prefix_iter,
+    bench_ipset_prefix_iter,
 );
 criterion_main!(benches);

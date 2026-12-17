@@ -173,8 +173,9 @@ impl<A: IpAddress> IpRange<A> {
     /// `1..254` decomposes into 14 prefixes. Returns an empty `Vec` for an
     /// invalid range.
     ///
-    /// To check whether a range is already a single CIDR block, prefer
-    /// [`prefix`](IpRange::prefix), which avoids allocating the full list.
+    /// This collects [`prefix_iter`](IpRange::prefix_iter); use that directly
+    /// to stream the prefixes without allocating. To check whether a range is
+    /// already a single CIDR block, prefer [`prefix`](IpRange::prefix).
     ///
     /// # Examples
     ///
@@ -189,58 +190,137 @@ impl<A: IpAddress> IpRange<A> {
     /// ```
     #[must_use]
     pub fn prefixes(&self) -> Vec<IpPrefix<A>> {
-        if !self.is_valid() {
-            return Vec::new();
+        self.prefix_iter().collect()
+    }
+
+    /// Returns a lazy iterator over the minimal list of CIDR prefixes that
+    /// exactly cover this range.
+    ///
+    /// Yields the same prefixes as [`prefixes`](IpRange::prefixes), in the
+    /// same ascending order, computing each one on demand and allocating
+    /// nothing. Yields nothing for an invalid range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::net::Ipv4Addr;
+    /// use ipnetx::prefix::IpPrefix;
+    /// use ipnetx::range::IpRange;
+    ///
+    /// let range = IpRange::new(Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 2));
+    /// let mut iter = range.prefix_iter();
+    /// assert_eq!(iter.next(), Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 0), 31).unwrap()));
+    /// assert_eq!(iter.next(), Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).unwrap()));
+    /// assert_eq!(iter.next(), None);
+    ///
+    /// // Stream without collecting: stop at the first /32.
+    /// let first_host = range.prefix_iter().find(|p| p.is_single_ip());
+    /// assert_eq!(first_host, Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).unwrap()));
+    /// ```
+    #[must_use]
+    pub fn prefix_iter(&self) -> PrefixIter<A> {
+        PrefixIter {
+            start: self.start.to_u128(),
+            end: self.end.to_u128(),
+            done: !self.is_valid(),
+            _family: std::marker::PhantomData,
         }
-
-        let mut result = Vec::new();
-        let mut start = self.start.to_u128();
-        let end = self.end.to_u128();
-        let bits = A::BITS as u32;
-
-        while start <= end {
-            // Alignment constraint: a CIDR block of 2^h addresses must start
-            // on a 2^h boundary, so h <= trailing_zeros(start).
-            let max_host_bits = start.trailing_zeros().min(bits);
-
-            // Size constraint: the block must fit within [start, end], so
-            // 2^h <= end - start + 1.  ilog2 gives floor(log2(size)), which
-            // is the largest h satisfying 2^h <= size.
-            // Special case: when span == u128::MAX the size is 2^128 (IPv6 full
-            // space), which overflows u128; alignment is the only constraint.
-            // When span fits in 63 bits we cast to u64 before calling ilog2 —
-            // u64::ilog2 maps to a single LZCNT on x86-64, while u128::ilog2
-            // requires branching over two 64-bit halves. For IPv4 this path is
-            // always taken (span <= u32::MAX).
-            let span = end - start;
-            let host_bits = if span == u128::MAX {
-                max_host_bits
-            } else if span >> 63 == 0 {
-                max_host_bits.min(((span + 1) as u64).ilog2())
-            } else {
-                max_host_bits.min((span + 1).ilog2())
-            };
-
-            let host_mask: u128 = if host_bits == 0 {
-                0
-            } else {
-                u128::MAX >> (128 - host_bits)
-            };
-            let mask = bits as u8 - host_bits as u8;
-
-            result.push(IpPrefix::new(A::from_u128(start), mask).unwrap());
-
-            // Advance start past the end of this block.
-            // If host_mask is u128::MAX we've consumed the whole address space.
-            match start.checked_add(host_mask).and_then(|n| n.checked_add(1)) {
-                Some(next) => start = next,
-                None => break,
-            }
-        }
-
-        result
     }
 }
+
+/// A lazy iterator over the CIDR decomposition of an [`IpRange`].
+///
+/// Created by [`IpRange::prefix_iter`]. Yields the minimal list of prefixes
+/// that exactly cover the range, in ascending address order.
+#[derive(Debug, Clone)]
+pub struct PrefixIter<A: IpAddress> {
+    /// Start of the part of the range not yet yielded.
+    start: u128,
+    /// Inclusive end of the range.
+    end: u128,
+    /// Set once the range is exhausted, or from the outset if it is invalid.
+    done: bool,
+    _family: std::marker::PhantomData<A>,
+}
+
+impl<A: IpAddress> PrefixIter<A> {
+    /// The most prefixes any range of this address family decomposes into:
+    /// at most two of each length, one on each side of the largest block.
+    pub(crate) const MAX_PREFIXES: usize = 2 * A::BITS as usize;
+
+    /// An iterator that yields nothing.
+    pub(crate) fn exhausted() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            done: true,
+            _family: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<A: IpAddress> Iterator for PrefixIter<A> {
+    type Item = IpPrefix<A>;
+
+    fn next(&mut self) -> Option<IpPrefix<A>> {
+        if self.done {
+            return None;
+        }
+
+        let start = self.start;
+        let end = self.end;
+        let bits = A::BITS as u32;
+
+        // Alignment constraint: a CIDR block of 2^h addresses must start
+        // on a 2^h boundary, so h <= trailing_zeros(start).
+        let max_host_bits = start.trailing_zeros().min(bits);
+
+        // Size constraint: the block must fit within [start, end], so
+        // 2^h <= end - start + 1.  ilog2 gives floor(log2(size)), which
+        // is the largest h satisfying 2^h <= size.
+        // Special case: when span == u128::MAX the size is 2^128 (IPv6 full
+        // space), which overflows u128; alignment is the only constraint.
+        // When span fits in 63 bits we cast to u64 before calling ilog2 —
+        // u64::ilog2 maps to a single LZCNT on x86-64, while u128::ilog2
+        // requires branching over two 64-bit halves. For IPv4 this path is
+        // always taken (span <= u32::MAX).
+        let span = end - start;
+        let host_bits = if span == u128::MAX {
+            max_host_bits
+        } else if span >> 63 == 0 {
+            max_host_bits.min(((span + 1) as u64).ilog2())
+        } else {
+            max_host_bits.min((span + 1).ilog2())
+        };
+
+        let host_mask: u128 = if host_bits == 0 {
+            0
+        } else {
+            u128::MAX >> (128 - host_bits)
+        };
+        let mask = bits as u8 - host_bits as u8;
+
+        // Advance start past the end of this block. If that overflows, the
+        // block reached the top of the address space; if it passes `end`,
+        // the block reached the end of the range. Either way we are done.
+        match start.checked_add(host_mask).and_then(|n| n.checked_add(1)) {
+            Some(next) if next <= end => self.start = next,
+            _ => self.done = true,
+        }
+
+        Some(IpPrefix::new(A::from_u128(start), mask).unwrap())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.done {
+            (0, Some(0))
+        } else {
+            (1, Some(Self::MAX_PREFIXES))
+        }
+    }
+}
+
+impl<A: IpAddress> std::iter::FusedIterator for PrefixIter<A> {}
 
 impl<A: IpAddress> std::fmt::Display for IpRange<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -874,6 +954,191 @@ mod tests {
         assert_eq!(prefixes[12].mask(), 127);
         assert_eq!(prefixes[13].ip(), Ipv6Addr::new(1, 0, 0, 0, 0, 0, 0, 0xfe));
         assert_eq!(prefixes[13].mask(), 128);
+    }
+
+    // --- prefix_iter() ---
+
+    // cargo test range::tests::test_v4_prefix_iter_entire_address_space
+    #[test]
+    fn test_v4_prefix_iter_entire_address_space() {
+        let range = IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (1, Some(64)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_entire_address_space
+    #[test]
+    fn test_v6_prefix_iter_entire_address_space() {
+        // span == u128::MAX: the size 2^128 does not fit in a u128.
+        let range = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::from_bits(u128::MAX));
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (1, Some(256)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_single_ip
+    #[test]
+    fn test_v4_prefix_iter_single_ip() {
+        let ip = Ipv4Addr::new(192, 0, 2, 7);
+        let prefixes: Vec<_> = IpRange::new(ip, ip).prefix_iter().collect();
+        assert_eq!(prefixes, [IpPrefix::new(ip, 32).unwrap()]);
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_single_ip
+    #[test]
+    fn test_v6_prefix_iter_single_ip() {
+        let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
+        let prefixes: Vec<_> = IpRange::new(ip, ip).prefix_iter().collect();
+        assert_eq!(prefixes, [IpPrefix::new(ip, 128).unwrap()]);
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_invalid_range
+    #[test]
+    fn test_v4_prefix_iter_invalid_range() {
+        let range = IpRange::new(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_invalid_range
+    #[test]
+    fn test_v6_prefix_iter_invalid_range() {
+        let range = IpRange::new(Ipv6Addr::from_bits(2), Ipv6Addr::from_bits(1));
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.next(), None);
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_ends_at_top_of_space
+    #[test]
+    fn test_v4_prefix_iter_ends_at_top_of_space() {
+        // Advancing past the last block overflows instead of passing `end`.
+        let range = IpRange::new(Ipv4Addr::new(255, 255, 255, 253), Ipv4Addr::BROADCAST);
+        let prefixes: Vec<_> = range.prefix_iter().collect();
+        assert_eq!(
+            prefixes,
+            [
+                IpPrefix::new(Ipv4Addr::new(255, 255, 255, 253), 32).unwrap(),
+                IpPrefix::new(Ipv4Addr::new(255, 255, 255, 254), 31).unwrap(),
+            ]
+        );
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_ends_at_top_of_space
+    #[test]
+    fn test_v6_prefix_iter_ends_at_top_of_space() {
+        let range = IpRange::new(Ipv6Addr::from_bits(1), Ipv6Addr::from_bits(u128::MAX));
+        let prefixes: Vec<_> = range.prefix_iter().collect();
+        // 1/128, 2/127, 4/126, ..., 2^127/1: one prefix per bit.
+        assert_eq!(prefixes.len(), 128);
+        for (bit, prefix) in prefixes.iter().enumerate() {
+            assert_eq!(prefix.ip(), Ipv6Addr::from_bits(1 << bit));
+            assert_eq!(prefix.mask(), 128 - bit as u8);
+        }
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_large_even_span
+    #[test]
+    fn test_v4_prefix_iter_large_even_span() {
+        // 2^31 + 1 addresses: one /1 and the address just past it.
+        let range = IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(128, 0, 0, 0));
+        let prefixes: Vec<_> = range.prefix_iter().collect();
+        assert_eq!(
+            prefixes,
+            [
+                IpPrefix::new(Ipv4Addr::UNSPECIFIED, 1).unwrap(),
+                IpPrefix::new(Ipv4Addr::new(128, 0, 0, 0), 32).unwrap(),
+            ]
+        );
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_large_even_span
+    #[test]
+    fn test_v6_prefix_iter_large_even_span() {
+        // A span of 2^65 needs the u128 ilog2 path: truncated to u64 the
+        // size would read as 1 and the range would decompose into /128s.
+        let range = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::from_bits(1 << 65));
+        let prefixes: Vec<_> = range.prefix_iter().collect();
+        assert_eq!(
+            prefixes,
+            [
+                IpPrefix::new(Ipv6Addr::UNSPECIFIED, 63).unwrap(),
+                IpPrefix::new(Ipv6Addr::from_bits(1 << 65), 128).unwrap(),
+            ]
+        );
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_is_fused
+    #[test]
+    fn test_v4_prefix_iter_is_fused() {
+        let range = IpRange::new(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (1, Some(64)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 1), 32).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (1, Some(64)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).unwrap())
+        );
+        for _ in 0..3 {
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+        }
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_is_fused
+    #[test]
+    fn test_v6_prefix_iter_is_fused() {
+        let range = IpRange::new(Ipv6Addr::from_bits(1), Ipv6Addr::from_bits(2));
+        let mut iter = range.prefix_iter();
+        assert_eq!(iter.size_hint(), (1, Some(256)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::from_bits(1), 128).unwrap())
+        );
+        assert_eq!(iter.size_hint(), (1, Some(256)));
+        assert_eq!(
+            iter.next(),
+            Some(IpPrefix::new(Ipv6Addr::from_bits(2), 128).unwrap())
+        );
+        for _ in 0..3 {
+            assert_eq!(iter.next(), None);
+            assert_eq!(iter.size_hint(), (0, Some(0)));
+        }
+    }
+
+    // cargo test range::tests::test_v4_prefix_iter_matches_prefixes
+    #[test]
+    fn test_v4_prefix_iter_matches_prefixes() {
+        let range = IpRange::new(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 254));
+        let streamed: Vec<_> = range.prefix_iter().collect();
+        assert_eq!(streamed.len(), 14);
+        assert_eq!(streamed, range.prefixes());
+    }
+
+    // cargo test range::tests::test_v6_prefix_iter_matches_prefixes
+    #[test]
+    fn test_v6_prefix_iter_matches_prefixes() {
+        // Span above 2^63 takes the u128 ilog2 path.
+        let range = IpRange::new(Ipv6Addr::from_bits(3), Ipv6Addr::from_bits(u128::MAX - 3));
+        let streamed: Vec<_> = range.prefix_iter().collect();
+        assert_eq!(streamed.len(), 252);
+        assert_eq!(streamed, range.prefixes());
     }
 
     // --- prefix() ---
