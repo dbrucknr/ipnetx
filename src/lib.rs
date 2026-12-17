@@ -11,6 +11,7 @@
 //! | [`prefix::IpPrefix`] | A CIDR prefix (`ip/mask`) |
 //! | [`ipset::IpSet`] | An immutable, normalized set of address ranges |
 //! | [`prefix_match::PrefixMatch`] | A prefix plus a window of acceptable prefix lengths |
+//! | [`partition::Partitioner`] | Splits the address space into contiguous buckets |
 //!
 //! Sets are constructed through [`ipset::IpSetBuilder`], which accepts
 //! arbitrary ranges and prefixes in any order and produces a sorted,
@@ -35,6 +36,7 @@
 
 pub mod interfaces;
 pub mod ipset;
+pub mod partition;
 pub mod prefix;
 pub mod prefix_match;
 mod private;
