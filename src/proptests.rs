@@ -1047,38 +1047,46 @@ fn check_exact_minimal_prefixes<A: IpAddress>(r: IpRange<A>) -> Result<(), TestC
     let prefixes = r.prefixes();
 
     prop_assert!(!prefixes.is_empty());
-    prop_assert!(
-        prefixes.len() <= 2 * A::BITS as usize,
-        "{} prefixes",
-        prefixes.len()
-    );
+    // A minimal decomposition never needs more than 2 blocks per bit.
+    prop_assert!(prefixes.len() <= 2 * A::BITS as usize);
 
     let mut next = Some(start);
     for p in &prefixes {
         let block = p.to_range();
-        prop_assert_eq!(p.ip(), block.start(), "{} has host bits set", p);
-        prop_assert_eq!(
-            Some(block.start().to_u128()),
-            next,
-            "gap or overlap at {}",
-            p
-        );
+        // No host bits set, and each block starts right after the previous one.
+        prop_assert_eq!(p.ip(), block.start());
+        prop_assert_eq!(Some(block.start().to_u128()), next);
 
         if p.mask() > 0 {
             let parent = IpPrefix::new(p.ip(), p.mask() - 1).unwrap().to_range();
             let parent_fits = parent.start().to_u128() >= start && parent.end().to_u128() <= end;
-            prop_assert!(
-                !parent_fits,
-                "{} is not maximal: its parent fits in {}",
-                p,
-                r
-            );
+            // Maximal: the parent block must not fit inside the range.
+            prop_assert!(!parent_fits);
         }
 
         next = block.end().to_u128().checked_add(1);
     }
     prop_assert_eq!(prefixes.last().unwrap().to_range().end(), r.end());
     Ok(())
+}
+
+// Random ranges essentially never span the whole space, so the one input that
+// decomposes to a /0 (which has no parent to check) is pinned here.
+#[test]
+fn full_space_prefixes_exact_and_minimal() {
+    let v4 = IpRange::new(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST);
+    check_exact_minimal_prefixes(v4).unwrap();
+    assert_eq!(
+        v4.prefixes(),
+        vec![IpPrefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()]
+    );
+
+    let v6 = IpRange::new(Ipv6Addr::UNSPECIFIED, Ipv6Addr::from_bits(u128::MAX));
+    check_exact_minimal_prefixes(v6).unwrap();
+    assert_eq!(
+        v6.prefixes(),
+        vec![IpPrefix::new(Ipv6Addr::UNSPECIFIED, 0).unwrap()]
+    );
 }
 
 proptest! {
@@ -1114,7 +1122,7 @@ proptest! {
         for r in &a {
             for ip in [r.start(), r.end()] {
                 let single: IpSetBuilder<Ipv4Addr> = std::iter::once(IpRange::new(ip, ip)).collect();
-                prop_assert!(single.build().is_subset_of(&a), "{{{}}} not a subset", ip);
+                prop_assert!(single.build().is_subset_of(&a));
             }
         }
     }
@@ -1124,7 +1132,7 @@ proptest! {
         for r in &a {
             for ip in [r.start(), r.end()] {
                 let single: IpSetBuilder<Ipv6Addr> = std::iter::once(IpRange::new(ip, ip)).collect();
-                prop_assert!(single.build().is_subset_of(&a), "{{{}}} not a subset", ip);
+                prop_assert!(single.build().is_subset_of(&a));
             }
         }
     }
