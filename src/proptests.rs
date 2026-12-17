@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::{
     interfaces::IpAddress,
-    ipset::{IpSet, IpSetBuilder},
+    ipset::{IpSet, IpSetBuilder, NotNormalized},
     prefix::IpPrefix,
     range::IpRange,
 };
@@ -1005,5 +1005,427 @@ proptest! {
             }
         }
         prop_assert_eq!(eager.build(), lazy.build());
+    }
+}
+
+// ── Set ergonomics: symmetric difference, operators, Ord, construction ───────
+
+/// Checks the normalization invariant on a raw slice of ranges: valid,
+/// sorted, non-overlapping, non-adjacent.
+fn is_normalized<A: IpAddress>(ranges: &[IpRange<A>]) -> bool {
+    ranges.iter().all(IpRange::is_valid)
+        && ranges.windows(2).all(|w| {
+            w[0].end()
+                .to_u128()
+                .checked_add(1)
+                .is_some_and(|next| next < w[1].start().to_u128())
+        })
+}
+
+/// A set whose ranges often touch the ends of the address space, so that
+/// boundary cases in the set operations get exercised.
+fn arb_ipv4_edge_set() -> impl Strategy<Value = IpSet<Ipv4Addr>> {
+    let edge = prop_oneof![
+        Just(0u32),
+        Just(1u32),
+        Just(u32::MAX - 1),
+        Just(u32::MAX),
+        0u32..64,
+        (u32::MAX - 64)..=u32::MAX,
+    ];
+    proptest::collection::vec((edge.clone(), edge), 0..=6).prop_map(|pairs| {
+        pairs
+            .into_iter()
+            .map(|(a, b)| {
+                IpRange::new(Ipv4Addr::from_bits(a.min(b)), Ipv4Addr::from_bits(a.max(b)))
+            })
+            .collect()
+    })
+}
+
+fn arb_ipv6_edge_set() -> impl Strategy<Value = IpSet<Ipv6Addr>> {
+    let edge = prop_oneof![
+        Just(0u128),
+        Just(1u128),
+        Just(u128::MAX - 1),
+        Just(u128::MAX),
+        0u128..64,
+        (u128::MAX - 64)..=u128::MAX,
+    ];
+    proptest::collection::vec((edge.clone(), edge), 0..=6).prop_map(|pairs| {
+        pairs
+            .into_iter()
+            .map(|(a, b)| {
+                IpRange::new(Ipv6Addr::from_bits(a.min(b)), Ipv6Addr::from_bits(a.max(b)))
+            })
+            .collect()
+    })
+}
+
+/// A set of 2 to 8 ranges with gaps between them, so it never collapses to
+/// fewer than two ranges.
+fn arb_spaced_set<A: IpAddress + 'static>() -> impl Strategy<Value = IpSet<A>> {
+    proptest::collection::vec((any::<u16>(), any::<u16>()), 2..=8).prop_map(|spans| {
+        let mut next = 0u128;
+        let mut ranges = Vec::new();
+        for (gap, len) in spans {
+            let start = next + u128::from(gap);
+            let end = start + u128::from(len);
+            ranges.push(IpRange::new(A::from_u128(start), A::from_u128(end)));
+            next = end + 2;
+        }
+        IpSet::from_sorted_ranges(ranges).unwrap()
+    })
+}
+
+macro_rules! set_ergonomics_props {
+    (
+        $set:ident, $small_set:expr, $edge_set:ident, $range:ident, $ip:ident,
+        $symdiff:ident, $symdiff_edges:ident, $symdiff_membership:ident,
+        $operators:ident, $roundtrip:ident, $rejects_shuffled:ident,
+        $rejects_overlap_or_adjacent:ident, $collect:ident
+    ) => {
+        proptest! {
+            #[test]
+            fn $symdiff(a in $set(), b in $set()) {
+                let got = a.symmetric_difference(&b);
+                prop_assert!(is_normalized(got.ranges()), "not normalized: {got}");
+                prop_assert_eq!(&got, &a.difference(&b).union(&b.difference(&a)));
+                prop_assert_eq!(&got, &b.symmetric_difference(&a));
+            }
+
+            #[test]
+            fn $symdiff_edges(a in $edge_set(), b in $edge_set()) {
+                let got = a.symmetric_difference(&b);
+                prop_assert!(is_normalized(got.ranges()), "not normalized: {got}");
+                prop_assert_eq!(&got, &a.difference(&b).union(&b.difference(&a)));
+                prop_assert_eq!(&got, &a.union(&b).difference(&a.intersection(&b)));
+            }
+
+            #[test]
+            fn $symdiff_membership(a in $set(), b in $set(), ip in $ip()) {
+                prop_assert_eq!(
+                    a.symmetric_difference(&b).contains_ip(ip),
+                    a.contains_ip(ip) != b.contains_ip(ip)
+                );
+            }
+
+            #[test]
+            fn $operators(a in $set(), b in $set()) {
+                prop_assert_eq!(&a | &b, a.union(&b));
+                prop_assert_eq!(&a & &b, a.intersection(&b));
+                prop_assert_eq!(&a - &b, a.difference(&b));
+                prop_assert_eq!(&a ^ &b, a.symmetric_difference(&b));
+                prop_assert_eq!(!&a, a.complement());
+            }
+
+            #[test]
+            fn $roundtrip(a in $set()) {
+                prop_assert_eq!(IpSet::from_sorted_ranges(a.ranges().to_vec()), Ok(a));
+            }
+
+            #[test]
+            fn $rejects_shuffled(a in $small_set, seed in any::<u64>()) {
+                // Rotate by a non-zero amount: the result is never sorted.
+                let mut ranges = a.ranges().to_vec();
+                let k = 1 + (seed as usize) % (ranges.len() - 1);
+                ranges.rotate_left(k);
+                prop_assert_eq!(
+                    IpSet::from_sorted_ranges(ranges),
+                    Err(NotNormalized::Unsorted { index: a.len() - k })
+                );
+            }
+
+            #[test]
+            fn $rejects_overlap_or_adjacent(a in $set(), r in $range(), at in any::<usize>()) {
+                // Inserting any extra valid range where it sorts makes the
+                // input overlapping or adjacent somewhere, unless it lands in
+                // a gap without touching either neighbour.
+                let mut ranges = a.ranges().to_vec();
+                let pos = ranges.partition_point(|x| x < &r);
+                ranges.insert(pos, r);
+                let result = IpSet::from_sorted_ranges(ranges.clone());
+                if is_normalized(&ranges) {
+                    prop_assert!(result.is_ok());
+                } else {
+                    let err = result.unwrap_err();
+                    prop_assert!(matches!(
+                        err,
+                        NotNormalized::Overlapping { .. } | NotNormalized::Adjacent { .. }
+                    ), "{err:?}");
+                }
+                // Duplicating any range is always rejected as an overlap.
+                if !a.is_empty() {
+                    let mut dup = a.ranges().to_vec();
+                    let i = at % dup.len();
+                    dup.insert(i, dup[i]);
+                    prop_assert_eq!(
+                        IpSet::from_sorted_ranges(dup),
+                        Err(NotNormalized::Overlapping { index: i + 1 })
+                    );
+                }
+            }
+
+            #[test]
+            fn $collect(ranges in proptest::collection::vec($range(), 0..=8)) {
+                let via_builder = ranges.iter().copied().collect::<IpSetBuilder<_>>().build();
+                let direct: IpSet<_> = ranges.iter().copied().collect();
+                prop_assert_eq!(&direct, &via_builder);
+                let mut extended = IpSetBuilder::new();
+                extended.extend(ranges.iter().copied());
+                prop_assert_eq!(&extended.build(), &via_builder);
+                let prefixes = via_builder.prefixes();
+                let from_prefixes: IpSet<_> = prefixes.iter().copied().collect();
+                prop_assert_eq!(&from_prefixes, &via_builder);
+                let mut extended = IpSetBuilder::new();
+                extended.extend(prefixes);
+                prop_assert_eq!(&extended.build(), &via_builder);
+            }
+        }
+    };
+}
+
+set_ergonomics_props!(
+    arb_ipv4_set,
+    arb_spaced_set::<Ipv4Addr>(),
+    arb_ipv4_edge_set,
+    arb_ipv4_range,
+    arb_ipv4,
+    prop_v4_symmetric_difference_matches_definition,
+    prop_v4_symmetric_difference_at_address_space_edges,
+    prop_v4_symmetric_difference_membership,
+    prop_v4_operators_match_methods,
+    prop_v4_from_sorted_ranges_roundtrip,
+    prop_v4_from_sorted_ranges_rejects_shuffled,
+    prop_v4_from_sorted_ranges_rejects_overlap_or_adjacent,
+    prop_v4_collect_into_ipset_matches_builder
+);
+set_ergonomics_props!(
+    arb_ipv6_set_full,
+    arb_spaced_set::<Ipv6Addr>(),
+    arb_ipv6_edge_set,
+    arb_ipv6_range_small,
+    arb_ipv6,
+    prop_v6_symmetric_difference_matches_definition,
+    prop_v6_symmetric_difference_at_address_space_edges,
+    prop_v6_symmetric_difference_membership,
+    prop_v6_operators_match_methods,
+    prop_v6_from_sorted_ranges_roundtrip,
+    prop_v6_from_sorted_ranges_rejects_shuffled,
+    prop_v6_from_sorted_ranges_rejects_overlap_or_adjacent,
+    prop_v6_collect_into_ipset_matches_builder
+);
+
+/// Derives a prefix from `a` that often shares its network, so that the
+/// tie-breaking keys of the order get exercised. `how` picks the relation;
+/// `other` supplies random bits.
+fn close_prefix<A: IpAddress>(a: IpPrefix<A>, other: IpPrefix<A>, len: u8, how: u8) -> IpPrefix<A> {
+    let net = a.to_range();
+    let host_mask = net.end().to_u128() - net.start().to_u128();
+    match how {
+        // Same address, another length.
+        0 => IpPrefix::new(a.ip(), len).unwrap(),
+        // Same network and length, host bits taken from `other`.
+        1 => {
+            let ip = net.start().to_u128() | (other.ip().to_u128() & host_mask);
+            IpPrefix::new(A::from_u128(ip), a.mask()).unwrap()
+        }
+        // Same network and length, host bits differing from `a` in only the
+        // lowest or only the highest host bit (when there are host bits).
+        2 | 3 => {
+            let bit = if how == 2 {
+                1 & host_mask
+            } else {
+                ((host_mask >> 1) + 1) & host_mask
+            };
+            IpPrefix::new(A::from_u128(a.ip().to_u128() ^ bit), a.mask()).unwrap()
+        }
+        // The same value again.
+        4 => a,
+        _ => other,
+    }
+}
+
+/// Two prefixes that often share a network.
+fn arb_close_prefix_pair<A>(
+    first: impl Strategy<Value = IpPrefix<A>>,
+    second: impl Strategy<Value = IpPrefix<A>>,
+    bits: u8,
+) -> impl Strategy<Value = (IpPrefix<A>, IpPrefix<A>)>
+where
+    A: IpAddress + 'static,
+{
+    (first, second, 0..=bits, 0u8..6)
+        .prop_map(|(a, other, len, how)| (a, close_prefix(a, other, len, how)))
+}
+
+/// Three prefixes, the second and third each often sharing a network with
+/// the first.
+fn arb_close_prefix_triple<A>(
+    first: impl Strategy<Value = IpPrefix<A>>,
+    second: impl Strategy<Value = IpPrefix<A>>,
+    third: impl Strategy<Value = IpPrefix<A>>,
+    bits: u8,
+) -> impl Strategy<Value = (IpPrefix<A>, IpPrefix<A>, IpPrefix<A>)>
+where
+    A: IpAddress + 'static,
+{
+    (first, second, third, 0..=bits, 0u8..6, 0..=bits, 0u8..6).prop_map(
+        |(a, x, y, len_b, how_b, len_c, how_c)| {
+            let b = close_prefix(a, x, len_b, how_b);
+            // Relate `c` to `b` half the time, so all three can share a network.
+            let base = if how_c % 2 == 0 { a } else { b };
+            (a, b, close_prefix(base, y, len_c, how_c))
+        },
+    )
+}
+
+/// Up to a dozen prefixes in clusters that share networks, with repeats.
+fn arb_close_prefix_vec<A>(
+    pair: impl Strategy<Value = (IpPrefix<A>, IpPrefix<A>)>,
+) -> impl Strategy<Value = Vec<IpPrefix<A>>>
+where
+    A: IpAddress + 'static,
+{
+    proptest::collection::vec(pair, 0..=6).prop_map(|pairs| {
+        let mut v: Vec<IpPrefix<A>> = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
+        if let Some(&first) = v.first() {
+            v.push(first);
+        }
+        v
+    })
+}
+
+fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+macro_rules! prefix_ord_props {
+    ($module:ident, $prefix:ident, $bits:expr) => {
+        mod $module {
+            use super::*;
+            use std::cmp::Ordering;
+            use std::collections::{BTreeSet, HashSet};
+
+            proptest! {
+                #[test]
+                fn ord_consistent_with_eq_and_hash(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.cmp(&b) == Ordering::Equal, a == b);
+                    if a == b {
+                        prop_assert_eq!(hash_of(&a), hash_of(&b));
+                    }
+                    prop_assert_eq!(a.cmp(&a), Ordering::Equal);
+                }
+
+                #[test]
+                fn ord_is_antisymmetric_and_total(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+                    let holds = [a < b, a == b, a > b];
+                    prop_assert_eq!(holds.iter().filter(|&&h| h).count(), 1);
+                    prop_assert_eq!(a <= b, !(a > b));
+                    prop_assert_eq!(a >= b, !(a < b));
+                }
+
+                #[test]
+                fn partial_cmp_agrees_with_cmp(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+                }
+
+                #[test]
+                fn ord_is_transitive(
+                    (a, b, c) in arb_close_prefix_triple($prefix(), $prefix(), $prefix(), $bits)
+                ) {
+                    let mut v = [a, b, c];
+                    v.sort();
+                    // Sorted, so every pair in order must compare in order.
+                    prop_assert!(v[0] <= v[1] && v[1] <= v[2]);
+                    prop_assert!(v[0] <= v[2]);
+                    if v[0] < v[1] || v[1] < v[2] {
+                        prop_assert!(v[0] < v[2]);
+                    }
+                }
+
+                #[test]
+                fn ord_is_network_then_len_then_ip(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    let key = |p: &IpPrefix<_>| (p.masked().ip(), p.mask(), p.ip());
+                    prop_assert_eq!(a.cmp(&b), key(&a).cmp(&key(&b)));
+                }
+
+                #[test]
+                fn network_order_agrees_with_range_start(
+                    (a, b) in arb_close_prefix_pair($prefix(), $prefix(), $bits)
+                ) {
+                    prop_assert_eq!(
+                        a.masked().ip().cmp(&b.masked().ip()),
+                        a.to_range().start().cmp(&b.to_range().start())
+                    );
+                    // So sorting prefixes sorts their ranges by start.
+                    if a <= b {
+                        prop_assert!(a.to_range().start() <= b.to_range().start());
+                    }
+                }
+
+                #[test]
+                fn sort_dedup_matches_hash_and_btree_sets(
+                    v in arb_close_prefix_vec(arb_close_prefix_pair($prefix(), $prefix(), $bits))
+                ) {
+                    let mut sorted = v.clone();
+                    sorted.sort();
+                    sorted.dedup();
+                    let hashed: HashSet<_> = v.iter().copied().collect();
+                    let btree: BTreeSet<_> = v.iter().copied().collect();
+                    prop_assert_eq!(sorted.len(), hashed.len());
+                    prop_assert_eq!(btree.len(), hashed.len());
+                    prop_assert_eq!(sorted.iter().copied().collect::<HashSet<_>>(), hashed);
+                    prop_assert_eq!(btree.into_iter().collect::<Vec<_>>(), sorted);
+                }
+
+                #[test]
+                fn same_network_and_len_sort_adjacent(
+                    v in arb_close_prefix_vec(arb_close_prefix_pair($prefix(), $prefix(), $bits))
+                ) {
+                    let mut sorted = v;
+                    sorted.sort();
+                    let key = |p: &IpPrefix<_>| (p.masked().ip(), p.mask());
+                    // Once a (network, length) group ends, it never reappears.
+                    let mut seen = HashSet::new();
+                    for w in sorted.chunk_by(|x, y| key(x) == key(y)) {
+                        prop_assert!(seen.insert(key(&w[0])), "group split: {:?}", key(&w[0]));
+                    }
+                }
+            }
+        }
+    };
+}
+
+prefix_ord_props!(prop_v4_prefix_ord, arb_ipv4_prefix, 32);
+prefix_ord_props!(prop_v6_prefix_ord, arb_ipv6_prefix, 128);
+
+proptest! {
+    #[test]
+    fn prop_v4_range_ord_is_start_then_end(a in arb_ipv4_range(), b in arb_ipv4_range()) {
+        prop_assert_eq!(a.cmp(&b), (a.start(), a.end()).cmp(&(b.start(), b.end())));
+        prop_assert_eq!(a.cmp(&b) == std::cmp::Ordering::Equal, a == b);
+    }
+
+    #[test]
+    fn prop_v6_range_ord_is_start_then_end(a in arb_ipv6_range_full(), b in arb_ipv6_range_full()) {
+        prop_assert_eq!(a.cmp(&b), (a.start(), a.end()).cmp(&(b.start(), b.end())));
+        prop_assert_eq!(a.cmp(&b) == std::cmp::Ordering::Equal, a == b);
+    }
+
+    #[test]
+    fn prop_v4_display_lists_ranges(a in arb_ipv4_set()) {
+        let inner: Vec<String> = a.ranges().iter().map(ToString::to_string).collect();
+        prop_assert_eq!(a.to_string(), format!("{{{}}}", inner.join(", ")));
     }
 }

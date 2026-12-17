@@ -82,7 +82,7 @@ route analysis, threat intelligence ingestion, and network auditing.
 | `a.intersection(&b) -> IpSet` | ✅ | "Which IPs are in both our network and this threat feed?" |
 | `a.difference(&b) -> IpSet` | ✅ | "Everything in the allow-list that isn't also in the block-list" |
 | `a.complement() -> IpSet` | ✅ | "Every IP *not* covered by this set" — deny-by-default rules |
-| `a.symmetric_difference(&b) -> IpSet` | ❌ | "What changed between two route tables?" — (a ∖ b) ∪ (b ∖ a); expressible today but no O(m+n) dedicated path |
+| `a.symmetric_difference(&b) -> IpSet` | ✅ | "What changed between two route tables?" — (a ∖ b) ∪ (b ∖ a) in a single O(m+n) pass; also `&a ^ &b` |
 
 ### Tier 2 — useful additions
 
@@ -93,7 +93,10 @@ route analysis, threat intelligence ingestion, and network auditing.
 | `IpSet::is_superset_of(&other)` | ✅ | Symmetric counterpart to `is_subset_of` |
 | `FromIterator<IpPrefix<A>>` for `IpSetBuilder` | ✅ | `prefixes.into_iter().collect::<IpSetBuilder<_>>()` |
 | `FromIterator<IpRange<A>>` for `IpSetBuilder` | ✅ | Same ergonomics for ranges |
-| `Display` for `IpSet` | ❌ | `IpRange` and `IpPrefix` are printable; `IpSet` is not — can't log or debug-print a set |
+| `Display` for `IpSet` | ✅ | `{10.0.0.0..10.0.0.255, 192.168.0.0..192.168.255.255}`; `{}` when empty |
+| `FromIterator` for `IpSet`, `Extend` for `IpSetBuilder` | ✅ | `prefixes.into_iter().collect::<IpSet<_>>()`, `builder.extend(ranges)` |
+| Operators on `&IpSet` | ✅ | `\|`, `&`, `-`, `^`, `!`, as on `BTreeSet` |
+| `Hash` / `Default` for `IpSet` | ✅ | Canonical representation, so derived hashing is well-defined |
 
 ### Tier 3 — table stakes
 
@@ -117,9 +120,9 @@ route analysis, threat intelligence ingestion, and network auditing.
 ### Priority 3 — ergonomics
 
 - **`IntoIterator` for `&IpSet` and `IpSet`** ✅ — `for range in &set { ... }` and consuming iteration both work; full iterator adapter chain available.
-- **`PartialOrd` / `Ord` on `IpRange` and `IpPrefix`** — these types have a natural ordering by start address but the traits are not implemented. Needed to sort a `Vec<IpRange>` without a custom comparator or use them in a `BTreeSet`.
+- **`PartialOrd` / `Ord` on `IpRange` and `IpPrefix`** ✅ — ranges order by (start, end); prefixes by (network, length, address as given), consistent with `Eq`. These types have a natural ordering by start address but the traits are not implemented. Needed to sort a `Vec<IpRange>` without a custom comparator or use them in a `BTreeSet`.
 - **Builder introspection** — `IpSetBuilder` is append-only until `build()` is called. A `len()` or `is_empty()` on the builder would occasionally be useful without requiring a full `build()`.
-- **`IpSet::from_ranges` bypass** — callers that already hold a sorted, non-overlapping `Vec<IpRange<A>>` (e.g. from their own parser or a deserialized wire format) have no way to skip the normalize cost inside `build()`. A `from_ranges_unchecked` or a debug-asserted `from_ranges` would remove that friction for ecosystem crates like `routemap`.
+- **`IpSet::from_ranges` bypass** ✅ — `IpSet::from_sorted_ranges` validates in O(n) and returns `NotNormalized` on bad input. Callers that already hold a sorted, non-overlapping `Vec<IpRange<A>>` (e.g. from their own parser or a deserialized wire format) have no way to skip the normalize cost inside `build()`. A `from_ranges_unchecked` or a debug-asserted `from_ranges` would remove that friction for ecosystem crates like `routemap`.
 - **Document `remove_range` O(n·k) cost** ✅ — resolved by lazy removal: `remove_range` is now O(1) and `build()` resolves all removals in a single O((n + k) log(n + k)) pass.
 
 ### Priority 4 - invariants + correctness

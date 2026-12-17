@@ -829,6 +829,105 @@ assert!(set.contains_ip(Ipv4Addr::new(10, 1, 2, 3)));
 assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 100)));
 ```
 
+`IpSet` itself implements `FromIterator` too, so you can skip the builder and
+collect straight into a set (it goes through the builder for you), and
+`IpSetBuilder` implements `Extend` for adding a batch to a builder you
+already have:
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::{IpSet, IpSetBuilder};
+use ipnetx::prefix::IpPrefix;
+
+let set: IpSet<Ipv4Addr> = ["10.0.0.0/8", "192.168.0.0/16"]
+    .iter()
+    .map(|s| s.parse::<IpPrefix<Ipv4Addr>>().unwrap())
+    .collect();
+assert_eq!(set.len(), 2);
+
+let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+builder.extend(set.prefixes());
+builder.extend(["172.16.0.0/12".parse::<IpPrefix<Ipv4Addr>>().unwrap()]);
+assert_eq!(builder.build().len(), 3);
+```
+
+If you already hold ranges that are sorted, valid, non-overlapping and
+non-adjacent (for example, read back from a cache that stored
+`set.ranges()`), `IpSet::from_sorted_ranges` checks that in one O(n) pass
+instead of sorting, and returns a `NotNormalized` error naming the first
+range that breaks the rule.
+
+### Operators, symmetric difference, and printing
+
+**Symmetric difference** — addresses in exactly one of the two sets, for
+example what changed between two versions of an allow-list. It runs in a
+single O(m + n) pass, without building `a − b` and `b − a` first:
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::IpSet;
+use ipnetx::prefix::IpPrefix;
+
+let p = |s: &str| s.parse::<IpPrefix<Ipv4Addr>>().unwrap();
+let before: IpSet<Ipv4Addr> = [p("10.0.0.0/24"), p("10.0.2.0/24")].into_iter().collect();
+let after: IpSet<Ipv4Addr> = [p("10.0.0.0/24"), p("10.0.1.0/24")].into_iter().collect();
+
+let changed = before.symmetric_difference(&after);
+assert_eq!(changed.to_string(), "{10.0.1.0..10.0.2.255}"); // one added, one removed /24
+```
+
+**Operators** — as with `std::collections::BTreeSet`, the set operations are
+available as operators on references. They return a new set and leave both
+operands untouched:
+
+| Operator | Method |
+|---|---|
+| `&a \| &b` | `a.union(&b)` |
+| `&a & &b` | `a.intersection(&b)` |
+| `&a - &b` | `a.difference(&b)` |
+| `&a ^ &b` | `a.symmetric_difference(&b)` |
+| `!&a` | `a.complement()` |
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::IpSet;
+use ipnetx::prefix::IpPrefix;
+
+let p = |s: &str| s.parse::<IpPrefix<Ipv4Addr>>().unwrap();
+let a: IpSet<Ipv4Addr> = [p("10.0.0.0/24")].into_iter().collect();
+let b: IpSet<Ipv4Addr> = [p("10.0.0.128/25"), p("10.0.1.0/24")].into_iter().collect();
+
+assert_eq!(&a | &b, a.union(&b));
+assert_eq!((&a & &b).to_string(), "{10.0.0.128..10.0.0.255}");
+assert_eq!((&a - &b).to_string(), "{10.0.0.0..10.0.0.127}");
+assert_eq!(&a ^ &b, &(&a | &b) - &(&a & &b));
+assert_eq!(!&!&a, a);
+```
+
+**Printing** — `IpSet` implements `Display`: its ranges in ascending order,
+each in `IpRange`'s `start..end` form, separated by `, ` and wrapped in
+braces. The empty set prints as `{}`.
+
+```rust
+use std::net::Ipv4Addr;
+use ipnetx::ipset::IpSet;
+use ipnetx::prefix::IpPrefix;
+
+let set: IpSet<Ipv4Addr> = ["192.168.0.0/16", "10.0.0.0/24"]
+    .iter()
+    .map(|s| s.parse::<IpPrefix<Ipv4Addr>>().unwrap())
+    .collect();
+assert_eq!(set.to_string(), "{10.0.0.0..10.0.0.255, 192.168.0.0..192.168.255.255}");
+assert_eq!(IpSet::<Ipv4Addr>::default().to_string(), "{}");
+```
+
+`IpSet` also implements `Hash` (two sets with the same addresses hash alike,
+so sets can be `HashMap` keys) and `Default` (the empty set). `IpRange` and
+`IpPrefix` implement `Ord`, so they sort and fit in a `BTreeSet`: ranges by
+start then end, prefixes by network address, then prefix length, then the
+address as given (so `10.0.0.1/24` and `10.0.0.0/24`, which are not `==`,
+never compare equal; call `masked()` first to treat them as one).
+
 ---
 
 ## Performance

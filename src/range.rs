@@ -13,7 +13,25 @@ use crate::{interfaces::IpAddress, prefix::IpPrefix};
 /// | `"10.0.0.1-10.0.0.255"` (wrong separator) | `MissingSeparator` |
 /// | `"999.0.0.1..10.0.0.255"` | `InvalidStart` |
 /// | `"10.0.0.1..999.0.0.255"` | `InvalidEnd` |
+///
+/// New variants may be added in future releases: the enum is
+/// `#[non_exhaustive]`, so a `match` on it outside this crate needs a
+/// wildcard (`_ =>`) arm.
+///
+/// ```compile_fail,E0004
+/// use ipnetx::range::ParseRangeError;
+///
+/// fn describe(err: ParseRangeError) -> &'static str {
+///     match err {
+///         ParseRangeError::MissingSeparator => "MissingSeparator",
+///         ParseRangeError::InvalidStart => "InvalidStart",
+///         ParseRangeError::InvalidEnd => "InvalidEnd",
+///         // Without a `_ => ...` arm this does not compile.
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseRangeError {
     /// The input did not contain a `..` separator.
     MissingSeparator,
@@ -56,7 +74,28 @@ impl std::error::Error for ParseRangeError {}
 /// assert!(range.contains(Ipv4Addr::new(10, 1, 2, 3)));
 /// assert!(!range.contains(Ipv4Addr::new(192, 168, 0, 1)));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// # Ordering
+///
+/// Ranges order by start address, then by end address, so sorting a
+/// `Vec<IpRange<_>>` puts it in the order [`IpSet::ranges`] uses, and ranges
+/// can be kept in a [`BTreeSet`](std::collections::BTreeSet). The order
+/// compares endpoints only; it says nothing about containment or overlap.
+/// Invalid ranges (`start > end`) are ordered by the same rule.
+///
+/// [`IpSet::ranges`]: crate::ipset::IpSet::ranges
+///
+/// ```
+/// use std::net::Ipv4Addr;
+/// use ipnetx::range::IpRange;
+///
+/// let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+/// let mut ranges = vec![r(5, 9), r(0, 9), r(0, 3)];
+/// ranges.sort();
+/// assert_eq!(ranges, [r(0, 3), r(0, 9), r(5, 9)]);
+/// ```
+// The derived order compares fields in declaration order: `start`, then `end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct IpRange<A: IpAddress> {
     start: A,
     end: A,
@@ -1187,5 +1226,69 @@ mod tests {
             .parse::<IpRange<Ipv6Addr>>()
             .unwrap_err();
         assert_eq!(err, ParseRangeError::InvalidStart);
+    }
+    // --- Ordering ---
+
+    // cargo test range::tests::test_v4_range_ord_by_start_then_end
+    #[test]
+    fn test_v4_range_ord_by_start_then_end() {
+        use std::cmp::Ordering;
+        let r = |a: u8, b: u8| IpRange::new(Ipv4Addr::new(10, 0, 0, a), Ipv4Addr::new(10, 0, 0, b));
+        assert_eq!(r(0, 9).cmp(&r(0, 9)), Ordering::Equal);
+        assert_eq!(r(0, 9).cmp(&r(1, 2)), Ordering::Less); // start decides
+        assert_eq!(r(1, 2).cmp(&r(0, 9)), Ordering::Greater);
+        assert_eq!(r(0, 3).cmp(&r(0, 9)), Ordering::Less); // then end
+        assert_eq!(r(0, 9).cmp(&r(0, 3)), Ordering::Greater);
+        assert_eq!(r(0, 9).partial_cmp(&r(0, 3)), Some(Ordering::Greater));
+        let mut v = vec![r(5, 9), r(9, 5), r(0, 9), r(0, 3)];
+        v.sort();
+        assert_eq!(v, [r(0, 3), r(0, 9), r(5, 9), r(9, 5)]);
+    }
+
+    // cargo test range::tests::test_v6_range_ord_by_start_then_end
+    #[test]
+    fn test_v6_range_ord_by_start_then_end() {
+        let r = |a: u128, b: u128| IpRange::new(Ipv6Addr::from_bits(a), Ipv6Addr::from_bits(b));
+        let set: std::collections::BTreeSet<_> = [r(5, 9), r(0, u128::MAX), r(0, 3), r(5, 9)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            set.into_iter().collect::<Vec<_>>(),
+            [r(0, 3), r(0, u128::MAX), r(5, 9)]
+        );
+    }
+    // cargo test range::tests::test_v4_range_ord_equal_starts_and_inverted
+    #[test]
+    fn test_v4_range_ord_equal_starts_and_inverted() {
+        let r = |a: u32, b: u32| IpRange::new(Ipv4Addr::from_bits(a), Ipv4Addr::from_bits(b));
+        // Equal starts: the end decides, and an inverted range (end below
+        // start) is just a smaller end.
+        let expected = [r(5, 0), r(5, 4), r(5, 5), r(5, 6), r(5, u32::MAX)];
+        let mut v = expected.to_vec();
+        v.reverse();
+        v.sort();
+        assert_eq!(v, expected);
+        assert!(!r(5, 4).is_valid());
+        // The start decides first, whether or not either range is valid.
+        assert!(r(9, 0) > r(5, u32::MAX));
+        assert!(r(0, u32::MAX) < r(1, 0));
+        assert!(r(u32::MAX, 0) > r(u32::MAX - 1, u32::MAX));
+        // Equal only when both endpoints are.
+        assert_eq!(r(7, 3).cmp(&r(7, 3)), std::cmp::Ordering::Equal);
+    }
+
+    // cargo test range::tests::test_v6_range_ord_equal_starts_and_inverted
+    #[test]
+    fn test_v6_range_ord_equal_starts_and_inverted() {
+        let r = |a: u128, b: u128| IpRange::new(Ipv6Addr::from_bits(a), Ipv6Addr::from_bits(b));
+        let expected = [r(5, 0), r(5, 4), r(5, 5), r(5, 6), r(5, u128::MAX)];
+        let mut v = expected.to_vec();
+        v.reverse();
+        v.sort();
+        assert_eq!(v, expected);
+        assert!(r(9, 0) > r(5, u128::MAX));
+        assert!(r(0, u128::MAX) < r(1, 0));
+        assert!(r(u128::MAX, 0) > r(u128::MAX - 1, u128::MAX));
+        assert_eq!(r(7, 3).cmp(&r(7, 3)), std::cmp::Ordering::Equal);
     }
 }
