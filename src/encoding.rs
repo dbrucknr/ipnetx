@@ -476,16 +476,23 @@ impl<A: IpAddress> IpSet<A> {
     /// assert_eq!(file, set.encode());
     /// ```
     pub fn encode_into<W: Write>(&self, mut writer: W) -> io::Result<()> {
+        self.encode_chunks(|chunk| writer.write_all(chunk))
+    }
+
+    /// Encodes the set and passes it to `emit` in chunks of at most
+    /// [`WRITE_BUFFER`] bytes, each but the last too full for another
+    /// range.
+    fn encode_chunks(&self, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
         let mut buf = Vec::with_capacity(WRITE_BUFFER);
         self.put_header(&mut buf);
         for (first, gap, span) in self.encoded_fields() {
             if buf.len() + MAX_RANGE_LEN > WRITE_BUFFER {
-                writer.write_all(&buf)?;
+                emit(&buf)?;
                 buf.clear();
             }
             put_range::<A>(&mut buf, first, gap, span);
         }
-        writer.write_all(&buf)
+        emit(&buf)
     }
 
     /// The exact length of [`encode`](IpSet::encode)'s output, computed in
@@ -1056,18 +1063,21 @@ mod tests {
     // cargo test encoding::tests::test_v4_encode_into_reports_writer_errors
     #[test]
     fn test_v4_encode_into_reports_writer_errors() {
-        struct Full;
-        impl Write for Full {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("full"))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        assert!(v4_set(&[]).encode_into(Full).is_err());
+        // A byte slice refuses writes past its end with `WriteZero`.
+        let full = |set: &IpSet<Ipv4Addr>, room: usize| {
+            let mut out = vec![0u8; room];
+            set.encode_into(&mut out[..]).unwrap_err().kind()
+        };
+        assert_eq!(full(&v4_set(&[]), 6), io::ErrorKind::WriteZero);
         let big: Vec<(u32, u32)> = (0..10_000u32).map(|i| (i * 1000, i * 1000)).collect();
-        assert!(v4_set(&big).encode_into(Full).is_err());
+        let big = v4_set(&big);
+        // Fails at the first chunk, and at the last.
+        assert_eq!(full(&big, 100), io::ErrorKind::WriteZero);
+        assert_eq!(full(&big, big.encoded_len() - 1), io::ErrorKind::WriteZero);
+        // Exactly enough room succeeds.
+        let mut out = vec![0u8; big.encoded_len()];
+        big.encode_into(&mut out[..]).unwrap();
+        assert_eq!(out, big.encode());
     }
 
     // cargo test encoding::tests::test_v6_decode_from_leaves_following_bytes
@@ -1519,17 +1529,6 @@ mod tests {
     // cargo test encoding::tests::test_v6_encode_into_writes_full_buffers
     #[test]
     fn test_v6_encode_into_writes_full_buffers() {
-        /// Records the length of every write.
-        struct Sizes(Vec<usize>);
-        impl Write for Sizes {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.push(buf.len());
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
         // 36 bytes per range (odd gaps and lengths of about 2¹¹⁶) after a
         // first range of varying size, so the buffer fills to every
         // possible length across the cases.
@@ -1539,10 +1538,14 @@ mod tests {
                 let mut ranges = vec![(start, start + (1u128 << length_bits))];
                 ranges.extend((1..1000u128).map(|i| ((i << 117) + 1, (i << 117) + (1 << 116) + 1)));
                 let set = v6_set(&ranges);
-                let mut sizes = Sizes(Vec::new());
-                set.encode_into(&mut sizes).unwrap();
-                assert_eq!(sizes.0.iter().sum::<usize>(), set.encoded_len());
-                let (last, full) = sizes.0.split_last().unwrap();
+                let mut sizes = Vec::new();
+                set.encode_chunks(|chunk| {
+                    sizes.push(chunk.len());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(sizes.iter().sum::<usize>(), set.encoded_len());
+                let (last, full) = sizes.split_last().unwrap();
                 assert!(*last <= WRITE_BUFFER);
                 assert!(full.len() >= 2);
                 for &len in full {
