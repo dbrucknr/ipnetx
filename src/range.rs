@@ -13,6 +13,7 @@ use crate::{interfaces::IpAddress, prefix::IpPrefix};
 /// | `"10.0.0.1-10.0.0.255"` (wrong separator) | `MissingSeparator` |
 /// | `"999.0.0.1..10.0.0.255"` | `InvalidStart` |
 /// | `"10.0.0.1..999.0.0.255"` | `InvalidEnd` |
+/// | `"10.0.0.255..10.0.0.1"` (start after end) | `Inverted` |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseRangeError {
     /// The input did not contain a `..` separator.
@@ -21,6 +22,11 @@ pub enum ParseRangeError {
     InvalidStart,
     /// The part after `..` is not a valid IP address for this address family.
     InvalidEnd,
+    /// Both addresses are valid, but the start is after the end.
+    ///
+    /// [`IpRange::new`] can still build such a range (it is treated as
+    /// empty); parsing rejects it because text is where bad input enters.
+    Inverted,
 }
 
 impl std::fmt::Display for ParseRangeError {
@@ -29,6 +35,7 @@ impl std::fmt::Display for ParseRangeError {
             Self::MissingSeparator => f.write_str("missing '..' separator"),
             Self::InvalidStart => f.write_str("invalid start address"),
             Self::InvalidEnd => f.write_str("invalid end address"),
+            Self::Inverted => f.write_str("range start is after its end"),
         }
     }
 }
@@ -259,10 +266,10 @@ impl<A: IpAddress> std::str::FromStr for IpRange<A> {
     /// separator `..` is unambiguous even for IPv6 because no valid IPv6
     /// address contains consecutive dots.
     ///
-    /// Construction always succeeds once both addresses parse — an inverted
-    /// range (`start > end`) is representable and simply treated as empty by
-    /// all operations. Use [`is_valid`](IpRange::is_valid) to check after
-    /// parsing if needed.
+    /// The result is always [valid](IpRange::is_valid): a range whose start
+    /// is after its end is rejected with [`ParseRangeError::Inverted`]. An
+    /// inverted range can still be built with [`IpRange::new`], where it is
+    /// treated as empty, but its `Display` output does not parse back.
     ///
     /// # Examples
     ///
@@ -284,6 +291,7 @@ impl<A: IpAddress> std::str::FromStr for IpRange<A> {
     /// assert!("10.0.0.1-10.0.0.255".parse::<IpRange<Ipv4Addr>>().is_err()); // wrong sep
     /// assert!("999.0.0.1..10.0.0.255".parse::<IpRange<Ipv4Addr>>().is_err()); // bad start
     /// assert!("10.0.0.1..999.0.0.255".parse::<IpRange<Ipv4Addr>>().is_err()); // bad end
+    /// assert!("10.0.0.9..10.0.0.1".parse::<IpRange<Ipv4Addr>>().is_err()); // inverted
     /// ```
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (start_str, end_str) = s
@@ -291,6 +299,9 @@ impl<A: IpAddress> std::str::FromStr for IpRange<A> {
             .ok_or(ParseRangeError::MissingSeparator)?;
         let start = A::parse_addr(start_str).ok_or(ParseRangeError::InvalidStart)?;
         let end = A::parse_addr(end_str).ok_or(ParseRangeError::InvalidEnd)?;
+        if start > end {
+            return Err(ParseRangeError::Inverted);
+        }
         Ok(IpRange::new(start, end))
     }
 }
@@ -1056,12 +1067,47 @@ mod tests {
         assert!(r.is_valid());
     }
 
-    // cargo test range::tests::test_v4_parse_inverted_is_representable
+    // cargo test range::tests::test_v4_parse_inverted_is_rejected
     #[test]
-    fn test_v4_parse_inverted_is_representable() {
-        // Parsing succeeds (construction always succeeds); is_valid() returns false.
-        let r: IpRange<Ipv4Addr> = "10.0.0.255..10.0.0.1".parse().unwrap();
+    fn test_v4_parse_inverted_is_rejected() {
+        let err = "10.0.0.255..10.0.0.1"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        // Adjacent endpoints, one apart in the wrong order.
+        let err = "10.0.0.2..10.0.0.1"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        // The extremes.
+        let err = "255.255.255.255..0.0.0.0"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        // Address errors are reported before order.
+        let err = "10.0.0.9..999.0.0.1"
+            .parse::<IpRange<Ipv4Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::InvalidEnd);
+    }
+
+    // cargo test range::tests::test_v4_inverted_range_is_still_constructible
+    #[test]
+    fn test_v4_inverted_range_is_still_constructible() {
+        let r = IpRange::new(Ipv4Addr::new(10, 0, 0, 255), Ipv4Addr::new(10, 0, 0, 1));
         assert!(!r.is_valid());
+        // Its Display output does not parse back.
+        assert_eq!(
+            r.to_string().parse::<IpRange<Ipv4Addr>>(),
+            Err(ParseRangeError::Inverted)
+        );
+    }
+
+    // cargo test range::tests::test_v4_parse_full_space
+    #[test]
+    fn test_v4_parse_full_space() {
+        let r: IpRange<Ipv4Addr> = "0.0.0.0..255.255.255.255".parse().unwrap();
+        assert!(r.is_valid());
     }
 
     // cargo test range::tests::test_v4_parse_round_trip
@@ -1115,6 +1161,10 @@ mod tests {
             ParseRangeError::InvalidEnd.to_string(),
             "invalid end address"
         );
+        assert_eq!(
+            ParseRangeError::Inverted.to_string(),
+            "range start is after its end"
+        );
     }
 
     // cargo test range::tests::test_v6_parse_valid
@@ -1152,12 +1202,41 @@ mod tests {
         assert!(r.is_valid());
     }
 
-    // cargo test range::tests::test_v6_parse_inverted_is_representable
+    // cargo test range::tests::test_v6_parse_inverted_is_rejected
     #[test]
-    fn test_v6_parse_inverted_is_representable() {
-        // Parsing succeeds; is_valid() returns false
-        let r: IpRange<Ipv6Addr> = "2001:db8::ff..2001:db8::1".parse().unwrap();
+    fn test_v6_parse_inverted_is_rejected() {
+        let err = "2001:db8::ff..2001:db8::1"
+            .parse::<IpRange<Ipv6Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        let err = "::1..::".parse::<IpRange<Ipv6Addr>>().unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        let err = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff..::"
+            .parse::<IpRange<Ipv6Addr>>()
+            .unwrap_err();
+        assert_eq!(err, ParseRangeError::Inverted);
+        let err = "2001:db8::ff..zz".parse::<IpRange<Ipv6Addr>>().unwrap_err();
+        assert_eq!(err, ParseRangeError::InvalidEnd);
+    }
+
+    // cargo test range::tests::test_v6_inverted_range_is_still_constructible
+    #[test]
+    fn test_v6_inverted_range_is_still_constructible() {
+        let r = IpRange::new(Ipv6Addr::from(2u128), Ipv6Addr::from(1u128));
         assert!(!r.is_valid());
+        assert_eq!(
+            r.to_string().parse::<IpRange<Ipv6Addr>>(),
+            Err(ParseRangeError::Inverted)
+        );
+    }
+
+    // cargo test range::tests::test_v6_parse_full_space
+    #[test]
+    fn test_v6_parse_full_space() {
+        let r: IpRange<Ipv6Addr> = "::..ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+            .parse()
+            .unwrap();
+        assert!(r.is_valid());
     }
 
     // cargo test range::tests::test_v6_parse_missing_separator

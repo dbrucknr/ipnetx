@@ -11,8 +11,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::{
     interfaces::IpAddress,
     ipset::{IpSet, IpSetBuilder},
-    prefix::IpPrefix,
-    range::IpRange,
+    prefix::{IpPrefix, ParsePrefixError},
+    range::{IpRange, ParseRangeError},
 };
 
 // ── Strategies ────────────────────────────────────────────────────────────────
@@ -1005,5 +1005,57 @@ proptest! {
             }
         }
         prop_assert_eq!(eager.build(), lazy.build());
+    }
+}
+
+// ── Strict parsing (#16) ─────────────────────────────────────────────────────
+
+proptest! {
+    // Parsing a prefix accepts exactly the canonical spelling of its length:
+    // padding with zeros or a '+' sign is always rejected.
+    // cargo test proptests::prop_v4_prefix_parse_is_canonical
+    #[test]
+    fn prop_v4_prefix_parse_is_canonical(p in arb_ipv4_prefix(), zeros in 1usize..3, plus: bool) {
+        let s = p.to_string();
+        prop_assert_eq!(s.parse::<IpPrefix<Ipv4Addr>>(), Ok(p));
+        let (addr, len) = s.split_once('/').unwrap();
+        let padded = format!("{addr}/{}{}{len}", if plus { "+" } else { "" }, "0".repeat(zeros));
+        prop_assert_eq!(padded.parse::<IpPrefix<Ipv4Addr>>(), Err(ParsePrefixError::InvalidMask));
+    }
+
+    // cargo test proptests::prop_v6_prefix_parse_is_canonical
+    #[test]
+    fn prop_v6_prefix_parse_is_canonical(p in arb_ipv6_prefix(), zeros in 1usize..3, plus: bool) {
+        let s = p.to_string();
+        prop_assert_eq!(s.parse::<IpPrefix<Ipv6Addr>>(), Ok(p));
+        let (addr, len) = s.split_once('/').unwrap();
+        let padded = format!("{addr}/{}{}{len}", if plus { "+" } else { "" }, "0".repeat(zeros));
+        prop_assert_eq!(padded.parse::<IpPrefix<Ipv6Addr>>(), Err(ParsePrefixError::InvalidMask));
+    }
+
+    // A parsed range is always valid, and a range parses exactly when it is
+    // valid.
+    // cargo test proptests::prop_v4_range_parses_iff_valid
+    #[test]
+    fn prop_v4_range_parses_iff_valid(a: u32, b: u32) {
+        let r = IpRange::new(Ipv4Addr::from(a), Ipv4Addr::from(b));
+        let parsed = r.to_string().parse::<IpRange<Ipv4Addr>>();
+        if r.is_valid() {
+            prop_assert_eq!(parsed, Ok(r));
+        } else {
+            prop_assert_eq!(parsed, Err(ParseRangeError::Inverted));
+        }
+    }
+
+    // cargo test proptests::prop_v6_range_parses_iff_valid
+    #[test]
+    fn prop_v6_range_parses_iff_valid(a: u128, b: u128) {
+        let r = IpRange::new(Ipv6Addr::from(a), Ipv6Addr::from(b));
+        let parsed = r.to_string().parse::<IpRange<Ipv6Addr>>();
+        if r.is_valid() {
+            prop_assert_eq!(parsed, Ok(r));
+        } else {
+            prop_assert_eq!(parsed, Err(ParseRangeError::Inverted));
+        }
     }
 }
