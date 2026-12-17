@@ -35,9 +35,9 @@
 //!
 //! # Format, version 1
 //!
-//! All multi-byte integers are unsigned [LEB128] varints: seven value bits
-//! per byte, least significant group first, high bit set on every byte but
-//! the last.
+//! Integers are unsigned [LEB128] varints unless stated otherwise: seven
+//! value bits per byte, least significant group first, high bit set on every
+//! byte but the last.
 //!
 //! | Field | Size | Value |
 //! |---|---|---|
@@ -45,22 +45,58 @@
 //! | version | 1 byte | `01` |
 //! | family | 1 byte | `04` for IPv4, `06` for IPv6 |
 //! | count | varint, at most 64 bits | number of ranges |
-//! | ranges | `count` × (varint, varint) | `gap`, `span` for each range, in address order |
+//! | ranges | `count` × 2 values | each range in address order, in the family's layout |
 //!
-//! Each range `[start, end]` is stored as two numbers:
+//! **The per-range layout depends on the family byte.** IPv4 stores each
+//! range as two plain varints. IPv6 stores two values in a trailing-zero
+//! form, because IPv6 data is mostly aligned prefixes whose sizes and gaps
+//! are large powers of two, which plain varints store in up to 19 bytes.
+//!
+//! ## IPv4 ranges (family `04`)
+//!
+//! Each range `[start, end]` is two varints of at most 32 bits:
 //!
 //! - `gap`: for the first range, `start` itself. For every later range,
 //!   `start − (previous end + 2)`. Ranges in an `IpSet` never touch, so a
 //!   later range starts at least two past the previous end, and `gap` is the
 //!   number of addresses beyond that minimum.
-//! - `span`: `end − start`, the range's length minus one. A length can be
-//!   2¹²⁸ (the whole IPv6 space), which does not fit in a `u128`; the length
-//!   minus one always does.
+//! - `span`: `end − start`, the range's length minus one.
 //!
-//! Both numbers fit in the family's width (32 or 128 bits), and a decoder
-//! rejects a varint that does not.
+//! ## IPv6 ranges (family `06`)
 //!
-//! ## Golden example
+//! Each range `[start, end]` is two values:
+//!
+//! - `gap`: for the first range, `start` itself (0 or more). For every later
+//!   range, `start − (previous end + 1)`, the number of addresses between the
+//!   two ranges, which is at least 1 because ranges never touch.
+//! - `length`: `end − start + 1`, from 1 to 2¹²⁸.
+//!
+//! Using the gap and the length themselves rather than "minus one" forms
+//! keeps aligned prefixes as powers of two: a /48 has length 2⁸⁰, and the
+//! gap between two aligned prefixes is a multiple of the smaller one's size.
+//!
+//! A value `v` from 0 to 2¹²⁸ is written as one byte `tz` followed by a
+//! varint `mantissa`:
+//!
+//! | `v` | `tz` | `mantissa` | Bytes |
+//! |---|---|---|---|
+//! | 0 | 0 | 0 | `00 00` |
+//! | 1 to 2¹²⁸ − 1 | trailing zero bits of `v`, 0 to 127 | `v >> tz`, odd, below 2¹²⁸⁻ᵗᶻ | 1 + 1 to 19 |
+//! | 2¹²⁸ (only the length of the full space) | 128 | 1 | `80 01` |
+//!
+//! `tz` is a single byte, not a varint: it is at most 128, so it always
+//! fits, a varint would never be shorter (and would take two bytes for 128),
+//! and a fixed byte keeps the canonical rule to a range check. Any aligned
+//! prefix length or power-of-two gap costs two bytes: `tz`, then mantissa
+//! `01`. A single unaligned address costs one byte more than as an IPv4
+//! varint would (`00 01` for length 1).
+//!
+//! A decoder rejects `tz` above 128, an even mantissa other than the `00 00`
+//! zero, a `tz` of 128 with a mantissa other than 1, a mantissa of
+//! `128 − tz` bits or more, a zero length, and a zero gap anywhere but the
+//! first range.
+//!
+//! ## Golden examples
 //!
 //! `{10.0.0.0/24, 10.0.2.0/24}` encodes to 17 bytes:
 //!
@@ -70,23 +106,39 @@
 //! FF 01        FF 01               gap 255 (10.0.2.0 − 10.0.1.1), span 255
 //! ```
 //!
+//! `{2001:db8:1::/48, 2001:db8:3::/48}` encodes to 21 bytes:
+//!
+//! ```text
+//! 49 50 4E 58  01  06  02          magic, version 1, IPv6, 2 ranges
+//! 50 81 80 E0 ED 90 80 08          gap 0x2001_0db8_0001 << 80: tz 80, mantissa 0x2001_0db8_0001
+//! 50 01                            length 2⁸⁰: tz 80, mantissa 1
+//! 50 01        50 01               gap 2⁸⁰, length 2⁸⁰
+//! ```
+//!
 //! ## Size
 //!
 //! The header is 7 bytes for a set of up to 127 ranges and never more than
-//! 16. Each IPv4 range takes 2 to 10 bytes (each varint holds at most 32 bits,
-//! so at most 5 bytes); each IPv6 range takes 2 to 38 bytes (at most 19 bytes
-//! per varint). In memory a range is 8 bytes (IPv4) or 32 bytes (IPv6).
-//! Dense, small ranges are cheapest: a run of /24s with /24 gaps costs 4
-//! bytes per range. Large, aligned IPv6 prefixes such as /48s cost about 24.
+//! 16. In memory a range is 8 bytes (IPv4) or 32 bytes (IPv6).
+//!
+//! - IPv4: 2 to 10 bytes per range (each varint holds at most 32 bits, so
+//!   at most 5 bytes). A run of /24s with /24 gaps costs 4 bytes per range.
+//! - IPv6: 4 to 40 bytes per range (each value is at most a `tz` byte and a
+//!   19-byte mantissa). An aligned prefix after another at a power-of-two
+//!   distance costs 4 bytes; unaligned ranges cost about what their
+//!   significant bits need, plus 2.
 //!
 //! # Canonical form
 //!
 //! Every set has exactly one encoding, and the decoder accepts only that
-//! encoding. It rejects overlong varints (a final `00` byte after the first),
-//! trailing bytes after the last range, and anything that would not be the
-//! encoding of a normalized set. So for sets `a` and `b` of the same family,
-//! `a.encode() == b.encode()` if and only if `a == b`, and encoded bytes can
-//! be hashed, compared or deduplicated directly.
+//! encoding. Each range's two numbers are determined by the set, each
+//! number has one representation (a minimal varint for IPv4; for IPv6 the
+//! trailing-zero count of a nonzero value is fixed, which fixes an odd
+//! mantissa, and 0 and 2¹²⁸ have one reserved form each), and the decoder
+//! rejects overlong varints (a final `00` byte after the first), every other
+//! representation listed above, and trailing bytes after the last range. So
+//! for sets `a` and `b` of the same family, `a.encode() == b.encode()` if and
+//! only if `a == b`, and encoded bytes can be hashed, compared or
+//! deduplicated directly.
 //!
 //! # Safety on untrusted input
 //!
@@ -98,11 +150,17 @@
 //! see the end of its input).
 //!
 //! Every successfully decoded set satisfies the `IpSet` invariant (sorted,
-//! non-overlapping, non-adjacent) by construction: `span ≥ 0` gives
-//! `end ≥ start`, and each later range starts at `previous end + 2 + gap`,
-//! which is at least two past the previous end. The decoder checks with
-//! overflow-safe arithmetic that each `start` and `end` stays within the
-//! family's maximum address, so no input can wrap around.
+//! non-overlapping, non-adjacent) by construction:
+//!
+//! - IPv4: `span ≥ 0` gives `end ≥ start`, and each later range starts at
+//!   `previous end + 2 + gap`, at least two past the previous end.
+//! - IPv6: a zero length is rejected, so `end = start + length − 1 ≥ start`;
+//!   a zero gap after the first range is rejected, so each later range
+//!   starts at `previous end + 1 + gap`, at least two past the previous end.
+//!
+//! The decoder checks with overflow-safe arithmetic that each `start` and
+//! `end` stays within the family's maximum address, so no input can wrap
+//! around.
 //!
 //! [LEB128]: https://en.wikipedia.org/wiki/LEB128
 
@@ -128,6 +186,10 @@ const WRITE_BUFFER: usize = 8192;
 
 /// The longest varint the format can contain: 128 bits in 7-bit groups.
 const MAX_VARINT_LEN: usize = 19;
+
+/// The longest encoded range: two IPv6 values of a trailing-zero byte and a
+/// varint each.
+const MAX_RANGE_LEN: usize = 2 * (1 + MAX_VARINT_LEN);
 
 /// Why [`IpSet::decode`] rejected its input.
 ///
@@ -162,14 +224,29 @@ pub enum DecodeError {
         offset: usize,
     },
     /// A varint holds a value wider than its field: 64 bits for the count,
-    /// 32 (IPv4) or 128 (IPv6) bits for a gap or span.
+    /// 32 bits for an IPv4 gap or span, and `128 − tz` bits for the mantissa
+    /// of an IPv6 value with `tz` trailing zeros.
     VarintOverflow {
         /// Where the varint starts.
         offset: usize,
     },
+    /// An IPv6 value is not in its one canonical trailing-zero form: the
+    /// trailing-zero byte is above 128, the mantissa is even (other than the
+    /// `00 00` form of zero), or the trailing-zero byte is 128 and the
+    /// mantissa is not 1.
+    NonCanonicalValue {
+        /// Where the value's trailing-zero byte is.
+        offset: usize,
+    },
+    /// An IPv6 range has length zero, or a later range has a gap of zero
+    /// (which would make it adjacent to the one before).
+    ZeroValue {
+        /// Where the value's trailing-zero byte is.
+        offset: usize,
+    },
     /// A range would start or end past the family's highest address.
     AddressOverflow {
-        /// Where the range's first varint starts.
+        /// Where the range's first byte is.
         offset: usize,
     },
     /// Bytes remain after the last range.
@@ -198,6 +275,12 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::VarintOverflow { offset } => {
                 write!(f, "varint too large for its field at byte {offset}")
+            }
+            DecodeError::NonCanonicalValue { offset } => {
+                write!(f, "non-canonical IPv6 value at byte {offset}")
+            }
+            DecodeError::ZeroValue { offset } => {
+                write!(f, "zero IPv6 gap or length at byte {offset}")
             }
             DecodeError::AddressOverflow { offset } => {
                 write!(f, "range past the highest address at byte {offset}")
@@ -250,19 +333,90 @@ fn put_varint(out: &mut Vec<u8>, mut value: u128) {
     out.push(value as u8);
 }
 
+/// An IPv6 value `v` in `0..=2¹²⁸`, passed around as `v − 1`, or `None`
+/// for zero, so that 2¹²⁸ fits in a `u128`.
+type Pow2Value = Option<u128>;
+
+/// The two bytes of the IPv6 value zero.
+const POW2_ZERO: [u8; 2] = [0, 0];
+
+/// The two bytes of the IPv6 value 2¹²⁸: 128 trailing zeros, mantissa 1.
+const POW2_FULL: [u8; 2] = [128, 1];
+
+/// The trailing-zero count and odd mantissa of a nonzero value below
+/// 2¹²⁸, given as `v − 1`.
+fn pow2_parts(v_minus_one: u128) -> (u8, u128) {
+    let v = v_minus_one + 1;
+    let tz = v.trailing_zeros();
+    (tz as u8, v >> tz)
+}
+
+/// Appends the IPv6 trailing-zero encoding of a value to `out`.
+fn put_pow2(out: &mut Vec<u8>, value: Pow2Value) {
+    match value {
+        None => out.extend_from_slice(&POW2_ZERO),
+        Some(u128::MAX) => out.extend_from_slice(&POW2_FULL),
+        Some(v_minus_one) => {
+            let (tz, mantissa) = pow2_parts(v_minus_one);
+            out.push(tz);
+            put_varint(out, mantissa);
+        }
+    }
+}
+
+/// The number of bytes `put_pow2` writes for `value`.
+fn pow2_len(value: Pow2Value) -> usize {
+    match value {
+        None | Some(u128::MAX) => 2,
+        Some(v_minus_one) => 1 + varint_len(pow2_parts(v_minus_one).1),
+    }
+}
+
+/// The stored IPv6 gap of a range: `start` for the first range, and
+/// `start − (previous end + 1)` (at least 1) after that. `gap` is the IPv4
+/// gap, `start − next`.
+fn v6_gap(first: bool, gap: u128) -> Pow2Value {
+    if first { gap.checked_sub(1) } else { Some(gap) }
+}
+
+/// Whether `A` stores ranges in the IPv6 layout.
+fn is_v6<A: IpAddress>() -> bool {
+    A::BITS == 128
+}
+
+/// Appends one range in `A`'s layout.
+fn put_range<A: IpAddress>(out: &mut Vec<u8>, first: bool, gap: u128, span: u128) {
+    if is_v6::<A>() {
+        put_pow2(out, v6_gap(first, gap));
+        put_pow2(out, Some(span));
+    } else {
+        put_varint(out, gap);
+        put_varint(out, span);
+    }
+}
+
+/// The number of bytes `put_range` writes.
+fn range_len<A: IpAddress>(first: bool, gap: u128, span: u128) -> usize {
+    if is_v6::<A>() {
+        pow2_len(v6_gap(first, gap)) + pow2_len(Some(span))
+    } else {
+        varint_len(gap) + varint_len(span)
+    }
+}
+
 impl<A: IpAddress> IpSet<A> {
-    /// The count and then each range's `(gap, span)`, as the format stores
-    /// them.
-    fn encoded_fields(&self) -> impl Iterator<Item = (u128, u128)> + '_ {
-        // `next` is the lowest address the next range may start at.
+    /// Each range as `(first, gap, span)`: whether it is the first range,
+    /// `start − next` where `next` is the lowest start the range may have
+    /// (0, or the previous end + 2), and `end − start`.
+    fn encoded_fields(&self) -> impl Iterator<Item = (bool, u128, u128)> + '_ {
         let mut next = 0u128;
-        self.ranges().iter().map(move |range| {
+        self.ranges().iter().enumerate().map(move |(i, range)| {
             let (start, end) = (range.start().to_u128(), range.end().to_u128());
             let gap = start - next;
             // Wraps only when `end` is within one of `u128::MAX`, and then
             // no range can follow.
             next = end.wrapping_add(2);
-            (gap, end - start)
+            (i == 0, gap, end - start)
         })
     }
 
@@ -284,9 +438,8 @@ impl<A: IpAddress> IpSet<A> {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());
         self.put_header(&mut out);
-        for (gap, span) in self.encoded_fields() {
-            put_varint(&mut out, gap);
-            put_varint(&mut out, span);
+        for (first, gap, span) in self.encoded_fields() {
+            put_range::<A>(&mut out, first, gap, span);
         }
         out
     }
@@ -325,13 +478,12 @@ impl<A: IpAddress> IpSet<A> {
     pub fn encode_into<W: Write>(&self, mut writer: W) -> io::Result<()> {
         let mut buf = Vec::with_capacity(WRITE_BUFFER);
         self.put_header(&mut buf);
-        for (gap, span) in self.encoded_fields() {
-            if buf.len() + 2 * MAX_VARINT_LEN > WRITE_BUFFER {
+        for (first, gap, span) in self.encoded_fields() {
+            if buf.len() + MAX_RANGE_LEN > WRITE_BUFFER {
                 writer.write_all(&buf)?;
                 buf.clear();
             }
-            put_varint(&mut buf, gap);
-            put_varint(&mut buf, span);
+            put_range::<A>(&mut buf, first, gap, span);
         }
         writer.write_all(&buf)
     }
@@ -342,7 +494,7 @@ impl<A: IpAddress> IpSet<A> {
     pub fn encoded_len(&self) -> usize {
         let header = MAGIC.len() + 2 + varint_len(self.len() as u128);
         self.encoded_fields()
-            .map(|(gap, span)| varint_len(gap) + varint_len(span))
+            .map(|(first, gap, span)| range_len::<A>(first, gap, span))
             .sum::<usize>()
             + header
     }
@@ -530,6 +682,66 @@ fn read_varint<S: Source>(source: &mut S, bits: u32) -> Result<u128, S::Error> {
     }
 }
 
+/// Reads one IPv6 value in its canonical trailing-zero form.
+fn read_pow2<S: Source>(source: &mut S) -> Result<Pow2Value, S::Error> {
+    let offset = source.offset();
+    let non_canonical = DecodeError::NonCanonicalValue { offset };
+    let tz = u32::from(source.byte()?);
+    if tz > 128 {
+        return Err(non_canonical.into());
+    }
+    if tz == 128 {
+        // Only 2¹²⁸ itself has 128 trailing zeros.
+        return match read_varint(source, 1)? {
+            1 => Ok(Some(u128::MAX)),
+            _ => Err(non_canonical.into()),
+        };
+    }
+    let mantissa = read_varint(source, 128 - tz)?;
+    if mantissa == 0 && tz == 0 {
+        return Ok(None);
+    }
+    if mantissa & 1 == 0 {
+        return Err(non_canonical.into());
+    }
+    // `mantissa < 2^(128 − tz)` (checked by `read_varint`), so this is
+    // exact, and the value is nonzero.
+    Ok(Some((mantissa << tz) - 1))
+}
+
+/// Reads one range's `gap` (`start − next`, as for IPv4) and `span`.
+fn read_range<A: IpAddress, S: Source>(
+    source: &mut S,
+    first: bool,
+) -> Result<(u128, u128), S::Error> {
+    if !is_v6::<A>() {
+        let bits = u32::from(A::BITS);
+        let gap = read_varint(source, bits)?;
+        return Ok((gap, read_varint(source, bits)?));
+    }
+    let gap_offset = source.offset();
+    let gap = read_pow2(source)?;
+    let span_offset = source.offset();
+    let span = read_pow2(source)?.ok_or(DecodeError::ZeroValue {
+        offset: span_offset,
+    })?;
+    let gap = match (first, gap) {
+        // The first range stores `start` itself; `next` is 0.
+        (true, None) => 0,
+        // A start of 2¹²⁸ is past every address.
+        (true, Some(v_minus_one)) => v_minus_one
+            .checked_add(1)
+            .ok_or(DecodeError::AddressOverflow { offset: gap_offset })?,
+        // A later range stores `start − (previous end + 1)`, which is
+        // `gap + 1`.
+        (false, Some(v_minus_one)) => v_minus_one,
+        (false, None) => {
+            return Err(DecodeError::ZeroValue { offset: gap_offset }.into());
+        }
+    };
+    Ok((gap, span))
+}
+
 /// Decodes the header and ranges of one set, leaving `source` just after
 /// the last range.
 fn decode_set<A: IpAddress, S: Source>(source: &mut S) -> Result<IpSet<A>, S::Error> {
@@ -557,14 +769,12 @@ fn decode_set<A: IpAddress, S: Source>(source: &mut S) -> Result<IpSet<A>, S::Er
     let mut ranges = Vec::with_capacity(capacity);
 
     let max = max_address::<A>();
-    let bits = u32::from(A::BITS);
     // The lowest address the next range may start at, or `None` once the
     // previous range ends too close to the top for another to follow.
     let mut next = Some(0u128);
     for _ in 0..count {
         let offset = source.offset();
-        let gap = read_varint(source, bits)?;
-        let span = read_varint(source, bits)?;
+        let (gap, span) = read_range::<A, S>(source, ranges.is_empty())?;
         let overflow = DecodeError::AddressOverflow { offset };
         let start = next
             .and_then(|n| n.checked_add(gap))
@@ -599,6 +809,14 @@ mod tests {
         ranges
             .iter()
             .map(|&(s, e)| IpRange::new(Ipv6Addr::from_bits(s), Ipv6Addr::from_bits(e)))
+            .collect::<IpSetBuilder<_>>()
+            .build()
+    }
+
+    fn v6_prefixes(prefixes: &[&str]) -> IpSet<Ipv6Addr> {
+        prefixes
+            .iter()
+            .map(|p| p.parse::<IpPrefix<Ipv6Addr>>().unwrap())
             .collect::<IpSetBuilder<_>>()
             .build()
     }
@@ -650,7 +868,9 @@ mod tests {
     // cargo test encoding::tests::test_v6_single_address_at_zero
     #[test]
     fn test_v6_single_address_at_zero() {
-        assert_eq!(round_trip(&v6_set(&[(0, 0)])), with(header(6, 1), &[0, 0]));
+        // Gap: the zero form `00 00`. Length 1: no trailing zeros, mantissa 1.
+        let bytes = round_trip(&v6_set(&[(0, 0)]));
+        assert_eq!(bytes, with(header(6, 1), &[0, 0, 0, 1]));
     }
 
     // cargo test encoding::tests::test_v4_single_address_at_max
@@ -666,8 +886,9 @@ mod tests {
     // cargo test encoding::tests::test_v6_single_address_at_max
     #[test]
     fn test_v6_single_address_at_max() {
+        // Gap u128::MAX is odd: tz 0 and a 19-byte mantissa. Length 1.
         let bytes = round_trip(&v6_set(&[(u128::MAX, u128::MAX)]));
-        let body = [&FF18[..], &[0x03, 0x00]].concat();
+        let body = [&[0x00][..], &FF18, &[0x03, 0x00, 0x01]].concat();
         assert_eq!(bytes, with(header(6, 1), &body));
     }
 
@@ -684,9 +905,9 @@ mod tests {
     // cargo test encoding::tests::test_v6_full_space
     #[test]
     fn test_v6_full_space() {
+        // Gap zero; length 2¹²⁸ in its reserved form: tz 128, mantissa 1.
         let bytes = round_trip(&v6_set(&[(0, u128::MAX)]));
-        let body = [&[0x00][..], &FF18, &[0x03]].concat();
-        assert_eq!(bytes, with(header(6, 1), &body));
+        assert_eq!(bytes, with(header(6, 1), &[0x00, 0x00, 0x80, 0x01]));
     }
 
     // cargo test encoding::tests::test_v4_touching_both_ends
@@ -705,9 +926,16 @@ mod tests {
     #[test]
     fn test_v6_touching_both_ends() {
         let set = v6_set(&[(0, 1), (u128::MAX - 1, u128::MAX)]);
-        // Second gap: (u128::MAX − 1) − (1 + 2) = u128::MAX − 4.
+        // First: gap 0, length 2 (tz 1, mantissa 1). Second: gap
+        // (u128::MAX − 1) − (1 + 1) = u128::MAX − 3, which is 4 × (2¹²⁶ − 1):
+        // tz 2 and a 126-bit mantissa; then length 2.
         let bytes = round_trip(&set);
-        let body = [&[0x00, 0x01, 0xFB][..], &FF18[1..], &[0x03, 0x01]].concat();
+        let body = [
+            &[0x00, 0x00, 0x01, 0x01, 0x02][..],
+            &FF18[1..],
+            &[0x7F, 0x01, 0x01],
+        ]
+        .concat();
         assert_eq!(bytes, with(header(6, 2), &body));
     }
 
@@ -729,14 +957,60 @@ mod tests {
         // 2001:db8::/127 and 2001:db8::3, one address apart.
         let base = 0x2001_0db8u128 << 96;
         let set = v6_set(&[(base, base + 1), (base + 3, base + 3)]);
-        // Gap 0x2001_0db8 << 96 (126 bits, 18 bytes), span 1; then gap 0
-        // (2001:db8::3 is the lowest start allowed after ::1), span 0.
-        let gap = [
-            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
-            0xEE, 0x86, 0x81, 0x40,
+        // Gap 0x2001_0db8 << 99 → tz 99 (0x63), mantissa 0x2001_0db8 >> 3;
+        // length 2 → tz 1, mantissa 1; then gap 1, length 1.
+        let body = [
+            0x63, 0xB7, 0xC3, 0x80, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
         ];
-        let body = [&gap[..], &[0x01, 0x00, 0x00]].concat();
         assert_eq!(round_trip(&set), with(header(6, 2), &body));
+    }
+
+    // cargo test encoding::tests::test_v6_golden_aligned_48
+    #[test]
+    fn test_v6_golden_aligned_48() {
+        let set = v6_prefixes(&["2001:db8:1::/48"]);
+        // Start 0x2001_0db8_0001 << 80: tz 80 (0x50), odd mantissa; length
+        // 2⁸⁰: tz 80, mantissa 1.
+        let body = [0x50, 0x81, 0x80, 0xE0, 0xED, 0x90, 0x80, 0x08, 0x50, 0x01];
+        assert_eq!(round_trip(&set), with(header(6, 1), &body));
+    }
+
+    // cargo test encoding::tests::test_v6_golden_aligned_48_pair
+    #[test]
+    fn test_v6_golden_aligned_48_pair() {
+        let set = v6_prefixes(&["2001:db8:1::/48", "2001:db8:3::/48"]);
+        // The second /48 costs 4 bytes: gap 2⁸⁰ and length 2⁸⁰.
+        let body = [
+            0x50, 0x81, 0x80, 0xE0, 0xED, 0x90, 0x80, 0x08, 0x50, 0x01, 0x50, 0x01, 0x50, 0x01,
+        ];
+        assert_eq!(round_trip(&set), with(header(6, 2), &body));
+    }
+
+    // cargo test encoding::tests::test_v6_golden_aligned_64
+    #[test]
+    fn test_v6_golden_aligned_64() {
+        let set = v6_prefixes(&["2001:db8:0:1::/64"]);
+        let body = [
+            0x40, 0x81, 0x80, 0x80, 0x80, 0x80, 0xB7, 0xC3, 0x80, 0x20, 0x40, 0x01,
+        ];
+        assert_eq!(round_trip(&set), with(header(6, 1), &body));
+    }
+
+    // cargo test encoding::tests::test_v6_aligned_prefixes_cost_four_bytes
+    #[test]
+    fn test_v6_aligned_prefixes_cost_four_bytes() {
+        // After the first, every aligned prefix whose gap is a power of two
+        // costs 4 bytes, whatever its length.
+        for len in [32u32, 48, 56, 64, 96, 127] {
+            let size = 1u128 << (128 - len);
+            let ranges: Vec<(u128, u128)> = (1..=100u128)
+                .map(|i| (2 * i * size, (2 * i + 1) * size - 1))
+                .collect();
+            let set = v6_set(&ranges);
+            let first = set.encoded_len() - 99 * 4;
+            assert_eq!(round_trip(&set).len(), first + 99 * 4);
+            assert!(first <= 7 + 6, "/{len}: first range costs {}", first - 7);
+        }
     }
 
     // cargo test encoding::tests::test_v4_count_takes_two_bytes
@@ -756,7 +1030,9 @@ mod tests {
         let ranges: Vec<(u128, u128)> = (0..128u128).map(|i| (i * 4, i * 4)).collect();
         let bytes = round_trip(&v6_set(&ranges));
         assert_eq!(&bytes[6..8], &[0x80, 0x01]);
-        assert_eq!(bytes.len(), 8 + 2 * 128);
+        // First range: gap 0, length 1; every later one: gap 3, length 1.
+        assert_eq!(bytes.len(), 8 + 4 * 128);
+        assert_eq!(&bytes[8..16], &[0, 0, 0, 1, 0, 3, 0, 1]);
     }
 
     // cargo test encoding::tests::test_v4_encode_into_large_set_spans_buffers
@@ -840,10 +1116,15 @@ mod tests {
     // cargo test encoding::tests::test_v6_error_unexpected_end_in_long_varint
     #[test]
     fn test_v6_error_unexpected_end_in_long_varint() {
-        let bytes = with(header(6, 1), &FF18);
+        let bytes = with(header(6, 1), &[&[0x00][..], &FF18].concat());
         assert_eq!(
             IpSet::<Ipv6Addr>::decode(&bytes),
-            Err(DecodeError::UnexpectedEnd { offset: 25 })
+            Err(DecodeError::UnexpectedEnd { offset: 26 })
+        );
+        // Ends right after a trailing-zero byte.
+        assert_eq!(
+            IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &[0x05])),
+            Err(DecodeError::UnexpectedEnd { offset: 8 })
         );
     }
 
@@ -866,10 +1147,10 @@ mod tests {
     // cargo test encoding::tests::test_v6_error_count_larger_than_input
     #[test]
     fn test_v6_error_count_larger_than_input() {
-        let bytes = with(header(6, 3), &[0, 0, 0, 0]);
+        let bytes = with(header(6, 3), &[0, 0, 0, 1, 0, 1, 0, 1]);
         assert_eq!(
             IpSet::<Ipv6Addr>::decode(&bytes),
-            Err(DecodeError::UnexpectedEnd { offset: 11 })
+            Err(DecodeError::UnexpectedEnd { offset: 15 })
         );
     }
 
@@ -974,11 +1255,17 @@ mod tests {
     // cargo test encoding::tests::test_v6_error_overlong_varint
     #[test]
     fn test_v6_error_overlong_varint() {
-        // A 19-byte zero.
-        let body = [&[0x80u8; 18][..], &[0x00, 0x00]].concat();
+        // Mantissa 1 written as two bytes.
+        let bytes = with(header(6, 1), &[0x00, 0x81, 0x00, 0x00, 0x01]);
         assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &body)),
-            Err(DecodeError::OverlongVarint { offset: 7 })
+            IpSet::<Ipv6Addr>::decode(&bytes),
+            Err(DecodeError::OverlongVarint { offset: 8 })
+        );
+        // Zero written with a two-byte mantissa.
+        let bytes = with(header(6, 1), &[0x00, 0x80, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            IpSet::<Ipv6Addr>::decode(&bytes),
+            Err(DecodeError::OverlongVarint { offset: 8 })
         );
     }
 
@@ -1010,15 +1297,81 @@ mod tests {
     // cargo test encoding::tests::test_v6_error_varint_overflow
     #[test]
     fn test_v6_error_varint_overflow() {
-        // 2^128.
-        let body = [&[0x80u8; 18][..], &[0x04, 0x00]].concat();
-        assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &body)),
-            Err(DecodeError::VarintOverflow { offset: 7 })
-        );
+        let overflows = |value: &[u8]| {
+            let bytes = with(header(6, 1), &[value, &[0x00, 0x01]].concat());
+            assert_eq!(
+                IpSet::<Ipv6Addr>::decode(&bytes),
+                Err(DecodeError::VarintOverflow { offset: 8 }),
+                "{value:02X?}"
+            );
+        };
+        // tz 0, mantissa 2¹²⁸ + 1.
+        overflows(&[&[0x00, 0x81][..], &[0x80; 17], &[0x04]].concat());
+        // tz 1, mantissa 2¹²⁸ − 1: one bit too wide for 127 bits.
+        overflows(&[&[0x01][..], &FF18, &[0x03]].concat());
+        // tz 127, mantissa 3.
+        overflows(&[0x7F, 0x03]);
+        // tz 128, mantissa 3.
+        overflows(&[0x80, 0x03]);
         // u128::MAX is the widest value that fits.
-        let body = [&FF18[..], &[0x03, 0x00]].concat();
+        let body = [&[0x00][..], &FF18, &[0x03, 0x00, 0x01]].concat();
         assert!(IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &body)).is_ok());
+    }
+
+    // cargo test encoding::tests::test_v6_error_non_canonical_value
+    #[test]
+    fn test_v6_error_non_canonical_value() {
+        let rejects = |body: &[u8], offset: usize| {
+            assert_eq!(
+                IpSet::<Ipv6Addr>::decode(&with(header(6, 1), body)),
+                Err(DecodeError::NonCanonicalValue { offset }),
+                "{body:02X?}"
+            );
+        };
+        // tz above 128.
+        rejects(&[0x81, 0x01, 0x00, 0x01], 7);
+        rejects(&[0xFF, 0x01, 0x00, 0x01], 7);
+        // Even mantissas: 4 = tz 2, mantissa 1, not tz 1, mantissa 2.
+        rejects(&[0x01, 0x02, 0x00, 0x01], 7);
+        rejects(&[0x00, 0x02, 0x00, 0x01], 7);
+        // Zero other than `00 00`.
+        rejects(&[0x03, 0x00, 0x00, 0x01], 7);
+        rejects(&[0x80, 0x00, 0x00, 0x01], 7);
+        // The same in the length.
+        rejects(&[0x00, 0x00, 0x00, 0x02], 9);
+        rejects(&[0x00, 0x00, 0x82, 0x01], 9);
+        // The canonical forms of those values are accepted.
+        for body in [[0x02, 0x01, 0x00, 0x01], [0x00, 0x00, 0x01, 0x01]] {
+            assert!(IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &body)).is_ok());
+        }
+    }
+
+    // cargo test encoding::tests::test_v6_error_zero_value
+    #[test]
+    fn test_v6_error_zero_value() {
+        // A range of length zero.
+        assert_eq!(
+            IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &[0x00, 0x00, 0x00, 0x00])),
+            Err(DecodeError::ZeroValue { offset: 9 })
+        );
+        // A second range adjacent to the first.
+        let bytes = with(
+            header(6, 2),
+            &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01],
+        );
+        assert_eq!(
+            IpSet::<Ipv6Addr>::decode(&bytes),
+            Err(DecodeError::ZeroValue { offset: 11 })
+        );
+        // A gap of one is the smallest allowed.
+        let bytes = with(
+            header(6, 2),
+            &[0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01],
+        );
+        assert_eq!(
+            IpSet::<Ipv6Addr>::decode(&bytes).unwrap(),
+            v6_set(&[(0, 0), (2, 2)])
+        );
     }
 
     // cargo test encoding::tests::test_v4_error_address_overflow
@@ -1053,32 +1406,29 @@ mod tests {
     // cargo test encoding::tests::test_v6_error_address_overflow
     #[test]
     fn test_v6_error_address_overflow() {
-        // start 1, span u128::MAX: the end wraps.
-        let body = [&[0x01][..], &FF18, &[0x03]].concat();
-        assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 1), &body)),
-            Err(DecodeError::AddressOverflow { offset: 7 })
-        );
-        // [0, u128::MAX − 1], then any range: `next` would be past u128::MAX.
-        let mut body = vec![0x00, 0xFE];
-        body.extend_from_slice(&FF18[1..]);
-        body.extend_from_slice(&[0x03, 0x00, 0x00]);
-        assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 2), &body)),
-            Err(DecodeError::AddressOverflow { offset: 27 })
-        );
+        let rejects = |count: u8, body: &[u8], offset: usize| {
+            assert_eq!(
+                IpSet::<Ipv6Addr>::decode(&with(header(6, count), body)),
+                Err(DecodeError::AddressOverflow { offset }),
+                "{body:02X?}"
+            );
+        };
+        // A first start of 2¹²⁸.
+        rejects(1, &[0x80, 0x01, 0x00, 0x01], 7);
+        // Start 1, length 2¹²⁸: the end wraps.
+        rejects(1, &[0x00, 0x01, 0x80, 0x01], 7);
+        // [0, u128::MAX − 1], then any range: no room is left.
+        let first = [&[0x00, 0x00, 0x00][..], &FF18, &[0x03]].concat();
+        rejects(2, &[&first[..], &[0x00, 0x01, 0x00, 0x01]].concat(), 29);
         // The full space, then any range.
-        let body = [&[0x00][..], &FF18, &[0x03, 0x00, 0x00]].concat();
-        assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 2), &body)),
-            Err(DecodeError::AddressOverflow { offset: 27 })
-        );
-        // [0, 0] then a gap that wraps the start past u128::MAX.
-        let body = [&[0x00, 0x00][..], &FF18, &[0x03, 0x00]].concat();
-        assert_eq!(
-            IpSet::<Ipv6Addr>::decode(&with(header(6, 2), &body)),
-            Err(DecodeError::AddressOverflow { offset: 9 })
-        );
+        rejects(2, &[0x00, 0x00, 0x80, 0x01, 0x00, 0x01, 0x00, 0x01], 11);
+        // [0, 0], then a gap of 2¹²⁸.
+        rejects(2, &[0x00, 0x00, 0x00, 0x01, 0x80, 0x01, 0x00, 0x01], 11);
+        // [0, 0], then a gap that puts the start one past u128::MAX.
+        let gap = [&[0x00][..], &FF18[1..], &[0xFF, 0x03]].concat();
+        let body = [&[0x00, 0x00, 0x00, 0x01][..], &gap, &[0x00, 0x01]].concat();
+        assert_eq!(gap.len(), 20);
+        rejects(2, &body, 11);
     }
 
     // cargo test encoding::tests::test_v4_error_trailing_bytes
@@ -1136,6 +1486,14 @@ mod tests {
                 "varint too large for its field at byte 8",
             ),
             (
+                DecodeError::NonCanonicalValue { offset: 11 },
+                "non-canonical IPv6 value at byte 11",
+            ),
+            (
+                DecodeError::ZeroValue { offset: 12 },
+                "zero IPv6 gap or length at byte 12",
+            ),
+            (
                 DecodeError::AddressOverflow { offset: 9 },
                 "range past the highest address at byte 9",
             ),
@@ -1172,13 +1530,14 @@ mod tests {
                 Ok(())
             }
         }
-        // 27 bytes per range after a first range of varying size, so the
-        // buffer fills to every possible length across the cases.
-        for first_gap in 0..13 {
-            for first_span in 0..13 {
-                let start = 1u128 << (7 * first_gap);
-                let mut ranges = vec![(start, start + (1u128 << (7 * first_span)))];
-                ranges.extend((1..1000u128).map(|i| (i << 100, (i << 100) + (1 << 80) - 1)));
+        // 36 bytes per range (odd gaps and lengths of about 2¹¹⁶) after a
+        // first range of varying size, so the buffer fills to every
+        // possible length across the cases.
+        for start_bits in 0..100 {
+            for length_bits in [0, 7, 14, 21, 28, 35, 42] {
+                let start = (1u128 << start_bits) | 1;
+                let mut ranges = vec![(start, start + (1u128 << length_bits))];
+                ranges.extend((1..1000u128).map(|i| ((i << 117) + 1, (i << 117) + (1 << 116) + 1)));
                 let set = v6_set(&ranges);
                 let mut sizes = Sizes(Vec::new());
                 set.encode_into(&mut sizes).unwrap();
@@ -1189,13 +1548,24 @@ mod tests {
                 for &len in full {
                     // Flushed only once another range might not fit.
                     assert!(len <= WRITE_BUFFER, "write of {len} bytes");
-                    assert!(
-                        len > WRITE_BUFFER - 2 * MAX_VARINT_LEN,
-                        "write of {len} bytes"
-                    );
+                    assert!(len > WRITE_BUFFER - MAX_RANGE_LEN, "write of {len} bytes");
                 }
             }
         }
+    }
+
+    // cargo test encoding::tests::test_v6_longest_range
+    #[test]
+    fn test_v6_longest_range() {
+        // An odd start and an odd length of 127 bits each: two values of a
+        // trailing-zero byte and a 19-byte mantissa. No range is longer.
+        let start = (1u128 << 126) | 1;
+        let set = v6_set(&[(start, start + (1 << 126))]);
+        assert_eq!(round_trip(&set).len(), 7 + MAX_RANGE_LEN);
+        assert_eq!(MAX_RANGE_LEN, 40);
+        // IPv4's longest range is shorter.
+        let set = v4_set(&[(1 << 28, 1 << 29)]);
+        assert_eq!(set.encoded_len(), 7 + 2 * 5);
     }
 
     // cargo test encoding::tests::test_capacity_limits

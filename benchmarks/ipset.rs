@@ -443,6 +443,10 @@ type Named<A> = Vec<(&'static str, IpSet<A>)>;
 ///   v6_blocks — /48s with a /48 gap between them, inside 2000::/3.
 ///   v6_random — one range of random offset and length (up to 2⁶⁴) in each
 ///               2⁸⁰-address slot inside 2000::/3.
+///   v6_mixed  — routing-table-like: 85% aligned prefixes of random length
+///               /32 to /64 and 15% single /128 hosts, all at random places
+///               in 2000::/3. Overlaps merge, so it holds slightly fewer
+///               than [`ENCODING_RANGES`] ranges.
 fn encoding_sets() -> (Named<Ipv4Addr>, Named<Ipv6Addr>) {
     let n = ENCODING_RANGES;
     let mut rng = 1u64;
@@ -474,6 +478,23 @@ fn encoding_sets() -> (Named<Ipv4Addr>, Named<Ipv6Addr>) {
             IpRange::new(Ipv6Addr::from_bits(start), Ipv6Addr::from_bits(start + len))
         })
         .collect();
+    let v6_mixed = (0..n)
+        .map(|_| {
+            let r = splitmix(&mut rng);
+            let addr =
+                base | (u128::from(splitmix(&mut rng)) << 61) ^ u128::from(splitmix(&mut rng));
+            let len = if r % 100 < 85 {
+                32 + (r >> 8) % 33
+            } else {
+                128
+            } as u8;
+            IpPrefix::new(Ipv6Addr::from_bits(addr), len)
+                .unwrap()
+                .masked()
+        })
+        .collect::<IpSetBuilder<_>>()
+        .build();
+    assert!(v6_mixed.len() > n as usize * 9 / 10);
     let build4 = |it: &mut dyn Iterator<Item = IpRange<Ipv4Addr>>| {
         let set = it.collect::<IpSetBuilder<_>>().build();
         assert_eq!(set.len(), n as usize, "encoding sets must not merge ranges");
@@ -492,6 +513,7 @@ fn encoding_sets() -> (Named<Ipv4Addr>, Named<Ipv6Addr>) {
         vec![
             ("v6_blocks", build6(&mut v6_blocks.into_iter())),
             ("v6_random", build6(&mut v6_random.into_iter())),
+            ("v6_mixed", v6_mixed),
         ],
     )
 }
@@ -508,6 +530,7 @@ fn bench_encoding(c: &mut Criterion) {
         set: &IpSet<A>,
     ) {
         let bytes = set.encode();
+        group.throughput(Throughput::Elements(set.len() as u64));
         eprintln!(
             "{name}: {} ranges, {} bytes encoded, {:.2} bytes/range (in memory: {} bytes/range)",
             set.len(),
@@ -529,7 +552,6 @@ fn bench_encoding(c: &mut Criterion) {
     let (v4, v6) = encoding_sets();
     let mut group = c.benchmark_group("encoding");
     group.sample_size(20);
-    group.throughput(Throughput::Elements(u64::from(ENCODING_RANGES)));
     for (name, set) in &v4 {
         run(&mut group, name, set);
     }

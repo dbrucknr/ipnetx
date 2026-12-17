@@ -833,9 +833,16 @@ assert!(set.contains_ip(Ipv4Addr::new(192, 168, 1, 100)));
 
 `IpSet` has a compact, canonical, versioned binary encoding for moving sets
 between processes and machines or caching them on disk. Ranges are
-delta-encoded as varints, so a set usually takes well under its in-memory size
-(about 4 bytes per range for typical IPv4 data, against 8 in memory). Each set
-has exactly one encoding, so equal sets have equal bytes. The format is
+delta-encoded, so a set usually takes well under its in-memory size:
+
+| Data | Encoded | In memory |
+|---|---|---|
+| IPv4 ranges (varints) | ~4 bytes per range | 8 |
+| Aligned IPv6 prefixes (trailing-zero form) | ~4 bytes per prefix | 32 |
+| Routing-table-like IPv6 mix (/32–/64 prefixes and /128 hosts) | ~10.5 bytes per range | 32 |
+| Random unaligned IPv6 ranges | ~23 bytes per range | 32 |
+
+Each set has exactly one encoding, so equal sets have equal bytes. The format is
 specified in the [`encoding`](https://docs.rs/ipnetx/latest/ipnetx/encoding/)
 module docs; it is separate from (and much smaller than) any Serde format.
 

@@ -1126,6 +1126,27 @@ encoding_props!(
     prop_v4_decode_mutated_encoding_is_canonical_or_rejected,
     prop_v4_truncated_encoding_is_rejected
 );
+/// Sets of aligned IPv6 prefixes of any length, /0 to /128: the case the
+/// IPv6 trailing-zero layout is for.
+fn arb_ipv6_prefix_set() -> impl Strategy<Value = IpSet<Ipv6Addr>> {
+    proptest::collection::vec(arb_ipv6_prefix(), 0..=8).prop_map(|prefixes| {
+        prefixes
+            .into_iter()
+            .map(|p| p.masked())
+            .collect::<IpSetBuilder<Ipv6Addr>>()
+            .build()
+    })
+}
+
+encoding_props!(
+    Ipv6Addr,
+    arb_ipv6_prefix_set,
+    prop_v6_prefixes_decode_inverts_encode,
+    prop_v6_prefixes_encoding_is_canonical,
+    prop_v6_prefixes_decode_random_bytes_never_panics,
+    prop_v6_prefixes_decode_mutated_encoding_is_canonical_or_rejected,
+    prop_v6_prefixes_truncated_encoding_is_rejected
+);
 encoding_props!(
     Ipv6Addr,
     arb_ipv6_set_full,
@@ -1144,9 +1165,29 @@ proptest! {
         prop_assert!(s.encoded_len() <= 16 + 10 * s.len());
     }
 
-    /// Each IPv6 range costs at most 38 bytes (two 19-byte varints).
+    /// Each IPv6 range costs at most 40 bytes (two values of a trailing-zero
+    /// byte and a 19-byte mantissa) and at least 4.
     #[test]
     fn prop_v6_encoded_size_bound(s in arb_ipv6_set_full()) {
-        prop_assert!(s.encoded_len() <= 16 + 38 * s.len());
+        prop_assert!(s.encoded_len() <= 16 + 40 * s.len());
+        prop_assert!(s.encoded_len() >= 7 + 4 * s.len());
+    }
+
+    /// An aligned IPv6 prefix costs at most a trailing-zero byte and the
+    /// significant bits of its start (the first gap is the start, a later gap
+    /// is at least the distance from the previous end), plus 2 bytes for its
+    /// power-of-two length.
+    #[test]
+    fn prop_v6_single_prefix_size(p in arb_ipv6_prefix()) {
+        let p = p.masked();
+        let set = IpSetBuilder::from_iter([p]).build();
+        let start = p.ip().to_bits();
+        let mantissa_bits = if start == 0 {
+            1
+        } else {
+            128 - start.leading_zeros() - start.trailing_zeros()
+        };
+        let gap_len = 1 + mantissa_bits.div_ceil(7) as usize;
+        prop_assert_eq!(set.encoded_len(), 7 + gap_len + 2);
     }
 }

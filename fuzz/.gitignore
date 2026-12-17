@@ -29,3 +29,4 @@ seeds/*/*
 !seeds/decode_ipset/full_v4
 !seeds/decode_ipset/full_v6
 !seeds/decode_ipset/both_ends_v6
+!seeds/decode_ipset/two_48s_v6
