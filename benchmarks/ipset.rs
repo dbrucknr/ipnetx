@@ -418,6 +418,80 @@ fn bench_ipset_prefixes(c: &mut Criterion) {
     group.finish();
 }
 
+/// `ingest::read_set` on 1M lines of text against the hand-rolled ways to
+/// read the same text.
+///
+/// The input is 1M pseudo-random IPv4 `/24`..`/32` prefixes, one per line,
+/// held in memory so that only parsing and building are measured:
+///   read_set          — `ingest::read_set` from a `Cursor`, one reused buffer.
+///   entries_builder   — `ingest::entries` into a builder by hand: the
+///                       iterator `read_set` is built on, so the same.
+///   lines_collect     — `BufRead::lines()` (a `String` per line), parse each,
+///                       collect into a `Vec`, then build.
+///   str_lines_add     — `str::lines()` over the whole text (no per-line
+///                       allocation), parse and `add_prefix` each: the floor.
+fn bench_ingest(c: &mut Criterion) {
+    use ipnetx::ingest::{self, ReadOptions};
+    use std::io::{BufRead, Cursor};
+
+    const LINES: usize = 1_000_000;
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut text = String::with_capacity(LINES * 18);
+    for _ in 0..LINES {
+        // xorshift64: deterministic, no dependency.
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mask = 24 + (state >> 59) as u8 % 9;
+        let ip = Ipv4Addr::from_bits((state >> 16) as u32);
+        let prefix = IpPrefix::new(ip, mask).unwrap().masked();
+        text.push_str(&prefix.to_string());
+        text.push('\n');
+    }
+
+    let mut group = c.benchmark_group("ingest_1m_lines");
+    group.sample_size(10);
+    group.throughput(criterion::Throughput::Bytes(text.len() as u64));
+    group.bench_function("read_set", |b| {
+        b.iter(|| {
+            let (set, _) =
+                ingest::read_set::<Ipv4Addr, _>(Cursor::new(text.as_bytes()), &ReadOptions::new())
+                    .unwrap();
+            black_box(set)
+        });
+    });
+    group.bench_function("entries_builder", |b| {
+        b.iter(|| {
+            let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+            let entries =
+                ingest::entries::<Ipv4Addr, _>(Cursor::new(text.as_bytes()), &ReadOptions::new());
+            for entry in entries {
+                builder.add_range(entry.unwrap().to_range());
+            }
+            black_box(builder.build())
+        });
+    });
+    group.bench_function("lines_collect", |b| {
+        b.iter(|| {
+            let prefixes: Vec<IpPrefix<Ipv4Addr>> = Cursor::new(text.as_bytes())
+                .lines()
+                .map(|line| line.unwrap().parse().unwrap())
+                .collect();
+            black_box(prefixes.into_iter().collect::<IpSetBuilder<_>>().build())
+        });
+    });
+    group.bench_function("str_lines_add", |b| {
+        b.iter(|| {
+            let mut builder = IpSetBuilder::<Ipv4Addr>::new();
+            for line in text.lines() {
+                builder.add_prefix(line.parse().unwrap());
+            }
+            black_box(builder.build())
+        });
+    });
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 
 criterion_group!(
@@ -435,5 +509,6 @@ criterion_group!(
     bench_is_subset_of,
     bench_iprange_prefixes,
     bench_ipset_prefixes,
+    bench_ingest,
 );
 criterion_main!(benches);

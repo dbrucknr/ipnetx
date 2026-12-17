@@ -109,6 +109,12 @@ impl<A: IpAddress> IpSetBuilder<A> {
         }
     }
 
+    /// How many ranges the add side holds, unmerged. Only tests ask.
+    #[cfg(test)]
+    pub(crate) fn pending_adds(&self) -> usize {
+        self.adds.ranges.len()
+    }
+
     /// Adds a single IP address to the set.
     ///
     /// Equivalent to adding a host prefix (`/32` for IPv4, `/128` for IPv6).
