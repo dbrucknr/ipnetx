@@ -84,7 +84,11 @@ To enumerate coverage of `R` (length `L`, `full_hops = L / 4`,
 ```
 node = root
 for hop in 0..=full_hops:
-    n = nibble(R.addr, hop)
+    // At hop BITS/4 (a full-width /32 or /128 query) no address bits are
+    // left: nibble() would compute shift = BITS - (hop + 1) * 4, which
+    // underflows. The node's only candidate is internal position 1 (rel 0),
+    // so use 0 there, as get_at does for rel_len == 0.
+    n = if hop < BITS / 4 { nibble(R.addr, hop) } else { 0 }
     max_rel = if hop < full_hops { 3 } else { rem }
     for rel in 0..=max_rel:
         bpos = (1 << rel) + (n >> (4 - rel))          // as in get_at
@@ -93,6 +97,10 @@ for hop in 0..=full_hops:
     if node.external bit n unset: stop
     node = node.children[rank(node.external, n)]
 ```
+
+`hop == BITS / 4` only happens when `hop == full_hops` and `rem == 0`, so the
+terminal node then checks `rel = 0` alone, with `bpos = 1`. Every other hop
+still has a nibble to read.
 
 Visits at most `L/4 + 1` nodes and does at most 4 bit tests per node, in a
 single root→leaf pass, with no allocation (a small struct holding the node
@@ -170,6 +178,11 @@ nodes). This is why the deferred `PrefixMatchMap` may prove unnecessary
 2. **Unit cases:** `/0` entry covers everything; query shorter than every
    stored prefix yields nothing; equal prefix included; more-specific
    entries excluded; removal and re-insertion reflected; empty table.
+   **Full-width queries:** a `/32` (IPv4) and a `/128` (IPv6) query whose
+   equal host entry exists must yield it (along with its covering entries)
+   without panicking: this is the terminal-node case in §4, where reading a
+   nibble at hop `BITS / 4` would underflow. Also query them against a table
+   without the host entry, and at addresses 0 and the max address.
 3. **Differential test in pathvector-rpki** before deleting the old loop:
    old `validate` vs covering-based `validate` on random VRP sets
    (duplicates, shared prefixes, edge `max_len` values including the
