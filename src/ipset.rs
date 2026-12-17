@@ -332,7 +332,7 @@ pub struct IpSet<A: IpAddress> {
 }
 
 impl<A: IpAddress> IpSet<A> {
-    fn new(ranges: Vec<IpRange<A>>) -> Self {
+    pub(crate) fn new(ranges: Vec<IpRange<A>>) -> Self {
         Self { ranges }
     }
 

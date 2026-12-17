@@ -22,6 +22,7 @@ jobs:
           - parse_prefix
           - ipset_ops
           - ipset_builder
+          - decode_ipset
     steps:
       - uses: actions/checkout@v6
 
